@@ -26,6 +26,14 @@ delivery vedi il tag git `claude/phase1-stm32h7`.
 >    [Copper-And-Code/lv_binding_micropython](https://github.com/Copper-And-Code/lv_binding_micropython),
 > 4. sì, è accettabile inizialmente aggiungere Renode.
 
+*Nota del 2026-12-08.* Il primo dei due repository citati, `Copper-And-Code/lv_micropython`, non è
+più pubblico e il suo link non risponde. Il codice a cui la citazione si riferisce (il supporto alle
+board STM32H743) si legge nelle pull request aperte da quel repository verso il progetto a monte,
+chiuse senza merge: [lvgl/lv_micropython #104](https://github.com/lvgl/lv_micropython/pull/104) e
+[#105](https://github.com/lvgl/lv_micropython/pull/105). I driver del display LTDC e del touch GT911
+sono in [lvgl/lv_binding_micropython #407](https://github.com/lvgl/lv_binding_micropython/pull/407),
+anch'essa chiusa senza merge.
+
 ## 3. Roadmap Phase 1 concordata
 
 ```

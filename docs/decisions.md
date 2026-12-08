@@ -1,0 +1,34 @@
+# Decisions of the Copper and Code fork
+
+Decisions taken in this fork, newest first, each with its date and its reason. Upstream Velxio has
+no such file: this one is the fork's own.
+
+## 2026-12-08: the README keeps upstream's whole, below a divider
+
+The README carried the fork's notes inside upstream's text: upstream's title, badges, sponsor table
+and partner links stood under the fork's name, with the fork's block between two of them. Now the
+fork's notes come first, under a title of their own, and upstream's README follows a divider that
+names the commit it is copied from: `8de13642` (2026-11-25), the merge base of `stm32h7-renode` and
+upstream's `master`.
+
+Nothing of upstream's text was removed or changed, its funding and partner links included: what
+the fork's page does with them is the owner's to decide.
+
+Check, to repeat whenever the README changes (it prints nothing when the two are the same; the
+commit is in the history of this branch, and a shallow clone that stops short of it has to fetch
+it first):
+
+```bash
+n=$(grep -n '^> upstream that this branch contains\.$' README.md | cut -d: -f1)
+tail -n +$((n + 2)) README.md | cmp - <(git show 8de136422d8382b397f40777476ce2091136627f:README.md)
+```
+
+When upstream is merged again, put its README below the divider as it is, and update the commit
+that the divider names.
+
+## 2026-12-08: a note after the quote in the Phase 1 brief, and the quote as it was
+
+`docs/STM32H7_PHASE1_BRIEF.md` quotes the owner's words at the start of the work, with a link to
+`Copper-And-Code/lv_micropython`, a repository that is no longer public. The brief is a record: the
+quote stays as written, dead link included, and a dated note after it says where that code can be
+read today. The note is in Italian, as the document is.
