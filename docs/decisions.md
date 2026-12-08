@@ -3,6 +3,17 @@
 Decisions taken in this fork, newest first, each with its date and its reason. Upstream Velxio has
 no such file: this one is the fork's own.
 
+## 2026-12-08: the ESP32 libraries of the lock come from a release that carries the ROM notices
+
+`scripts/prebuilt.lock` moves from `velxio-2026.11.27c` to `velxio-2026.12.08` of
+Copper-And-Code/qemu-picsimlab. The libraries are built from the same sources: no source file
+changed between the two tags. What changed is the archive, which now has, next to the four ESP32
+boot ROM images, Espressif's copyright notice for them, what Espressif states of their licence and
+the notices of the third-party software inside them (`ESP32-ROMS*`). `scripts/fetch-prebuilt.sh`
+puts them in `prebuilt/qemu/` with the images, and `Dockerfile.standalone` copies that folder
+whole into the image: wherever the images go, the notices go with them. The four archives of
+November have the images without the notices; this repository no longer points to any of them.
+
 ## 2026-12-08: the README keeps upstream's whole, below a divider
 
 The README carried the fork's notes inside upstream's text: upstream's title, badges, sponsor table
