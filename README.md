@@ -4,6 +4,9 @@
 > (AGPLv3) that adds three panel boards running MicroPython + LVGL (STM32H743 Core, ESP32-4848S040,
 > Waveshare RP2350-Touch-LCD-4), the Copper and Code Studio examples, a 3D World and video recording.
 > It is not an official Velxio build: see [What this fork adds](#copper-and-code-fork-what-this-fork-adds).
+> Copper and Code is a personal project: its author works at STMicroelectronics, which makes the
+> STM32H743 emulated here; the project is not part of that work and uses public documentation only,
+> and ST does not sponsor or endorse it.
 > Try it in the browser, nothing to install:
 > [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Copper-And-Code/velxio?ref=stm32h7-renode)
 > (the editor opens on port 5173; see `.devcontainer/README.md`). Credits and licenses: `/credits` in the app.
