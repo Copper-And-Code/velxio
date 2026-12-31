@@ -38,6 +38,12 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
 from app.core.hooks import materialize_library_scope, scope_retry_allowed
+from app.services.partition_table import (
+    USER_PARTITIONS_NAME,
+    find_user_partition_csv,
+    parse_user_partition_csv,
+    render_partition_csv,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +187,10 @@ def _write_arduino_user_files(
         if name.endswith('.ino'):
             continue
         if f is entry_file and name.endswith(_COMPILED_SUFFIXES):
+            continue
+        if name == USER_PARTITIONS_NAME:
+            # The project's partition table belongs at the project root
+            # (_partition_csv_for), not among the sources.
             continue
         target = _user_main_name(name)
         if target is None:
@@ -1740,6 +1750,66 @@ def _wifi_rewrite_notes(replaced: list[str]) -> list[str]:
     ]
 
 
+def _wifi_rewrite_summary(replaced: list[str]) -> Optional[str]:
+    """The build's own record of an SSID rewrite, for its output and the build
+    cache: that the code's network was swapped for the emulated one, WITHOUT
+    the network's name. The result is stored in the cache, which is shared
+    between users and kept on disk, and no result names the user's network
+    (TestNothingNewTellsTheCredentials). The live log, which only the user
+    who built it reads, names it (_wifi_rewrite_notes). None when nothing was
+    replaced (velxio/velxio-prod#295)."""
+    names = list(dict.fromkeys(replaced))
+    if not names:
+        return None
+    what = 'The WiFi networks in the code are' if len(names) > 1 else 'The WiFi network in the code is'
+    return (
+        f'[velxio] {what} not part of the emulated network; this build connects to '
+        f'"{_QEMU_WIFI_SSID}" instead (open, no password)'
+    )
+
+
+def _app_size_line(app_bytes: int, partition_csv: str) -> Optional[str]:
+    """The flash line arduino-cli prints, for an ESP-IDF build: the app image
+    against the smallest app partition, the limit check_sizes.py applies.
+    ESP-IDF prints only check_sizes.py's own line, in hex ("binary size
+    0x327a0 bytes ... 93% free"), so an ESP32 build said nothing a reader of
+    an Uno build would recognise, and the build cache, which keeps
+    arduino-cli's size lines, had nothing to keep (velxio/velxio-prod#288).
+    None when the table has no app partition."""
+    apps = [
+        e['size'] for e in ESPIDFCompiler._parse_partition_csv(partition_csv)
+        if e['type'] == 'app' and e['size'] > 0
+    ]
+    if not apps:
+        return None
+    limit = min(apps)
+    return (
+        f'Sketch uses {app_bytes} bytes ({app_bytes * 100 // limit}%) of program '
+        f'storage space. Maximum is {limit} bytes.'
+    )
+
+
+def _success_stdout(
+    stdout: str, app_bytes: int, partition_csv: str, wifi_replaced: list[str],
+) -> str:
+    """A successful build's output: the build log, then the notes that belong
+    to the build rather than to the run, which the build cache keeps
+    (compile.py, _artifact_store_sync): that the code's network was swapped
+    for the emulated one, which went only to the live log before and so never
+    reached a cached build (velxio/velxio-prod#295), and the flash line."""
+    tail = []
+    rewrite = _wifi_rewrite_summary(wifi_replaced)
+    if rewrite:
+        tail.append(rewrite)
+    size = _app_size_line(app_bytes, partition_csv)
+    if size:
+        tail.append(size)
+    if not tail:
+        return stdout
+    head = stdout if not stdout or stdout.endswith('\n') else stdout + '\n'
+    return head + '\n'.join(tail) + '\n'
+
+
 def _ino_sketch(files: list[dict]) -> tuple[str, dict | None]:
     """(the text compiled as the sketch, the file it is when there is no .ino).
 
@@ -1847,6 +1917,39 @@ _MAIN_CONFIGURE_INPUTS = frozenset(('CMakeLists.txt', 'idf_component.yml'))
 _SKETCH_OUTPUTS = (
     'velxio-sketch.elf', 'velxio-sketch.bin', 'velxio-sketch.map', 'merged_flash.bin',
 )
+
+
+# The template wrapper's switch for the one-tick sleep after every loop()
+# (esp-idf-template/main/main.cpp): on for the simulator, off for a real board.
+_LOOP_YIELD_SIM_LINE = '#define VELXIO_LOOP_YIELD 1\n'
+_LOOP_YIELD_BOARD_LINE = '#define VELXIO_LOOP_YIELD 0\n'
+
+
+def _wrapper_for_hardware(main_cpp: Path) -> bool:
+    """Turn the template wrapper in main/ into the one for a real board.
+
+    The simulator's wrapper sleeps one tick after every pass of loop(), so a
+    sketch that polls in a tight loop lets the emulator idle; on a board that
+    caps loop() at the tick rate (about 1000 passes a second) and the Arduino
+    IDE does no such thing. A build for a real board gets loop() back to back.
+
+    Returns whether the wrapper was rewritten: False when there is none (the
+    sketch brings its own app_main()) or it no longer carries the line (a
+    template edited without this; logged). Safe in the shared variant dir:
+    the next simulator build restores the template's main.cpp, whose content
+    differs from what this build compiled, and _advance_changed_inputs gives
+    it a new mtime, so ninja compiles it again.
+    """
+    try:
+        text = main_cpp.read_text(encoding='utf-8')
+    except OSError:
+        return False
+    if _LOOP_YIELD_SIM_LINE not in text:
+        logger.warning(f'[espidf] {main_cpp} has no {_LOOP_YIELD_SIM_LINE.strip()!r}; '
+                       'the build for the board keeps the loop yield')
+        return False
+    main_cpp.write_text(text.replace(_LOOP_YIELD_SIM_LINE, _LOOP_YIELD_BOARD_LINE, 1), encoding='utf-8')
+    return True
 
 
 def _forget_hardware_build(project_dir: Path) -> None:
@@ -2652,7 +2755,42 @@ class ESPIDFCompiler:
         f = board_fqbn.lower()
         if 'esp32s3' in f:
             return True
-        return any(v in f for v in ('nano_nora', 'm5stack_cardputer', 'm5stack_stamps3', 'm5stamp_s3'))
+        if any(v in f for v in ('nano_nora', 'm5stack_cardputer', 'm5stack_stamps3', 'm5stamp_s3')):
+            return True
+        # Any other board of the core: boards.txt says which chip it carries
+        # (lolin_s3_mini, lilygo_t_display_s3, um_feathers3 name no chip).
+        return self._boards_txt_mcu(board_fqbn) == 'esp32s3'
+
+    # (board id, core root) -> build.mcu; boards.txt never changes at runtime.
+    _mcu_cache: dict = {}
+
+    def _boards_txt_mcu(self, board_fqbn: str) -> str | None:
+        """``<board>.build.mcu`` from arduino-esp32's boards.txt, or None when no
+        installed core defines the board."""
+        board_id, _ = self._fqbn_board_id_and_options(board_fqbn)
+        if not board_id:
+            return None
+        needle = f'{board_id}.build.mcu='
+        for root in (
+            os.environ.get('ARDUINO_ESP32_V3_PATH', '/opt/arduino-esp32-3'),
+            os.environ.get('ARDUINO_ESP32_PATH', '/opt/arduino-esp32'),
+        ):
+            if not root:
+                continue
+            key = (board_id, root)
+            if key not in self._mcu_cache:
+                try:
+                    text = (Path(root) / 'boards.txt').read_text(encoding='utf-8', errors='ignore')
+                except OSError:
+                    # Not cached: a core that is not there yet may be later.
+                    continue
+                self._mcu_cache[key] = next(
+                    (ln.split('=', 1)[1].strip() for ln in text.splitlines() if ln.startswith(needle)),
+                    None,
+                )
+            if self._mcu_cache[key]:
+                return self._mcu_cache[key]
+        return None
 
     # Cache: boards.txt is a few hundred KB and never changes at runtime.
     _variant_cache: dict = {}
@@ -6276,6 +6414,8 @@ class ESPIDFCompiler:
             drops += (
                 'CONFIG_ARDUINO_RUNNING_CORE',
                 'CONFIG_ARDUINO_EVENT_RUNNING_CORE',
+                'CONFIG_ARDUINO_RUN_CORE',
+                'CONFIG_ARDUINO_EVENT_RUN_CORE',
             )
         if idf_target in ('esp32c3', 'esp32c6', 'esp32c5'):
             drops += (
@@ -6450,6 +6590,77 @@ class ESPIDFCompiler:
             logger.warning(f'[espidf] Unknown partition scheme {scheme!r}, using huge_app')
             csv = self._PARTITION_CSVS['huge_app']
         return csv
+
+    def _partition_csv_for(
+        self,
+        files: list[dict] | None,
+        board_options: dict,
+        progress_callback: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """The partition table this build uses (issue #437).
+
+        A partitions.csv among the project files wins over the Partition
+        Scheme option, as it does in the Arduino IDE, when it parses, holds
+        an app partition and fits the selected flash size
+        (partition_table.parse_user_partition_csv). It is written back in
+        canonical form, never as the request sent it. A table that fails the
+        check is not used: the build says why and takes the scheme's.
+        """
+        generated = self._render_partition_csv(board_options['partitionScheme'])
+        user_csv = find_user_partition_csv(files)
+        if user_csv is None:
+            return generated
+
+        def note(text: str) -> None:
+            logger.info(f'[espidf] {text}')
+            if progress_callback is not None:
+                try:
+                    progress_callback(f'[velxio] {text}\n')
+                except Exception:
+                    pass
+
+        entries, reason = self._user_partition_entries(files, board_options)
+        if entries is None:
+            note(
+                f'partitions.csv is not used ({reason}); building with the '
+                f'{board_options["partitionScheme"]} partition scheme'
+            )
+            return generated
+        note('using the partitions.csv of the project instead of the partition scheme')
+        return render_partition_csv(entries)
+
+    def _user_partition_entries(
+        self, files: list[dict] | None, board_options: dict,
+    ) -> tuple[list[dict] | None, str | None]:
+        """The project's own partition table checked against the selected
+        flash size: (entries, None) when the build uses it, (None, reason)
+        when it does not, (None, None) when the project has none."""
+        user_csv = find_user_partition_csv(files)
+        if user_csv is None:
+            return None, None
+        flash_bytes = self._FLASH_SIZE_BYTES.get(
+            board_options.get('flashSize'), 4 * 1024 * 1024,
+        )
+        return parse_user_partition_csv(user_csv, flash_bytes)
+
+    def _user_partition_token(
+        self, files: list[dict] | None, board_options: dict,
+    ) -> str:
+        """What a project's own partition table adds to the build-dir hash.
+
+        partitions.csv is a configure input: writing another table into a
+        shared variant dir re-runs cmake for that build and again for the
+        next ordinary build there. A build with its own table therefore gets
+        its own variant, named after the canonical table, so two projects
+        with the same layout share it however their files are spelled.
+
+        Empty when the build uses the scheme's table (no file, or one that
+        is refused), on purpose: every existing variant keeps its hash.
+        """
+        entries, _ = self._user_partition_entries(files, board_options)
+        if entries is None:
+            return ''
+        return hashlib.sha256(render_partition_csv(entries).encode()).hexdigest()[:12]
 
     @staticmethod
     def _parse_partition_csv(csv_text: str) -> list[dict]:
@@ -6876,6 +7087,9 @@ class ESPIDFCompiler:
             str(f.get('content', '')) for f in files
             if str(f.get('name', '')).endswith(('.ino', '.cpp', '.c', '.h', '.hpp'))
         ))
+        # A project that brings its own partition table builds in its own
+        # variant (see _user_partition_token). Empty for every other build.
+        _partition_token = self._user_partition_token(files, normalized_opts)
 
         # Per-compile mode decision (see _use_idf5). Decided HERE — not in
         # _compile_in_dir — because it picks the IDF major, which everything
@@ -6950,6 +7164,7 @@ class ESPIDFCompiler:
                     + f'|libroots:{int(_PER_LIB_ROOTS)}'
                     + _lang_token
                     + (f'|c:{_components_token}' if _components_token else '')
+                    + (f'|p:{_partition_token}' if _partition_token else '')
                 ).encode()
             ).hexdigest()[:12]
             try:
@@ -7305,8 +7520,9 @@ class ESPIDFCompiler:
         if prev_board_cmake != board_cmake:
             board_cmake_path.write_text(board_cmake, encoding='utf-8')
 
-        # Generate partitions.csv per the selected scheme.
-        partition_csv = self._render_partition_csv(board_options['partitionScheme'])
+        # partitions.csv: the project's own when it has a usable one, else
+        # the table of the selected scheme.
+        partition_csv = self._partition_csv_for(files, board_options, progress_callback)
         _write_if_changed(project_dir / 'partitions.csv', partition_csv)
 
         # The sketch: every .ino tab as one text (see _ino_sketch).
@@ -7390,6 +7606,8 @@ class ESPIDFCompiler:
                 name = PurePosixPath(str(f.get('name') or '').replace('\\', '/')).name
                 if not name:
                     continue
+                if str(f.get('name') or '') == USER_PARTITIONS_NAME:
+                    continue  # the partition table: see _partition_csv_for
                 content = f.get('content', '')
                 if has_wifi and normalize_wifi:
                     normalized = self._normalize_wifi_for_qemu_idf(content, wifi_replaced)
@@ -7454,6 +7672,9 @@ class ESPIDFCompiler:
                     'stdout': '',
                     'stderr': '',
                 }
+            if for_hardware:
+                # A real board: loop() back to back, as in the Arduino IDE.
+                _wrapper_for_hardware(project_dir / 'main' / 'main.cpp')
 
             # Remove the pure-C main to avoid conflict
             main_c = project_dir / 'main' / 'main.c'
@@ -8117,6 +8338,20 @@ class ESPIDFCompiler:
 
         binary_b64 = base64.b64encode(merged_path.read_bytes()).decode('ascii')
         logger.info(f'[espidf] Compilation successful — {len(binary_b64) // 1024} KB (base64), has_wifi={has_wifi}')
+
+        # The flash line arduino-cli prints, on the live log too, so a fresh
+        # ESP32 build reads like an Uno build and like its cached copy.
+        try:
+            app_bytes = (build_dir / 'velxio-sketch.bin').stat().st_size
+        except OSError:
+            app_bytes = 0
+        size_line = _app_size_line(app_bytes, partition_csv) if app_bytes else None
+        if size_line and progress_callback is not None:
+            try:
+                progress_callback(size_line + '\n')
+            except Exception:
+                pass
+        all_stdout = _success_stdout(all_stdout, app_bytes, partition_csv if app_bytes else '', wifi_replaced)
 
         result_ok: dict = {
             'success': True,

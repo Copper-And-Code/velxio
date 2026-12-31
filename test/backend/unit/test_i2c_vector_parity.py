@@ -96,7 +96,8 @@ TWINS = {
 
 # Models in esp32_i2c_slaves.py with no register file to hold to vectors: the
 # sink takes whatever a display or an expander is sent and hands it to the tab.
-NO_REGISTER_FILE = {'I2CWriteSink'}
+# The touch panel of the ESP32-4848S040 has a model here and none in the tab.
+NO_REGISTER_FILE = {'I2CWriteSink', 'GT911Slave'}
 
 FILES = {path.name: json.loads(path.read_text(encoding='utf-8'))
          for path in sorted(VECTOR_DIR.glob('*.json'))}

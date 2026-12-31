@@ -2,6 +2,13 @@
   "editor": {
     "toolbar": {
       "languageMode": "Language mode",
+      "languageChange": {
+        "title": "Switch to {{to}}?",
+        "body": "Your {{from}} files are kept on this board. {{to}} starts from an example. Switch back to {{from}} any time to get them.",
+        "bodyBack": "Your {{from}} files are kept on this board, and your {{to}} files come back.",
+        "confirm": "Switch to {{to}}",
+        "withFiles": "{{language}} (your files)"
+      },
       "compile": {
         "addBoard": "Add a board to compile",
         "loading": "Loading…",
@@ -13,7 +20,11 @@
         "runMicropython": "Run MicroPython",
         "run": "Run (auto-compiles if needed)",
         "runActiveOnly": "Run only {{name}}",
-        "options": "Run options"
+        "options": "Run options",
+        "verifying": "Checking circuit...",
+        "emptyCircuit": "Add a board or component to run",
+        "digitalRunning": "Digital simulation running",
+        "resumeDigital": "Resume digital simulation"
       },
       "stop": "Stop",
       "reset": "Reset",
@@ -25,7 +36,7 @@
       },
       "import": "Import project (.vlx Velxio or .zip Wokwi)",
       "export": "Export the current project as a .zip file",
-      "uploadFirmware": "Upload firmware (.hex, .bin, .elf, .ihex) to bypass compilation",
+      "uploadFirmware": "Upload firmware (.hex, .bin, .elf, .uf2, .ihex) to bypass compilation",
       "toggleConsole": "Toggle Output Console",
       "libHint": {
         "message": "Missing library? Install it from the",
@@ -50,7 +61,16 @@
         "title": "Flash to a real board over USB",
         "pick": "Flash which board?",
         "active": "active"
-      }
+      },
+      "dismissError": "Dismiss error"
+    },
+    "firmware": {
+      "unreadable": "This firmware file is damaged or incomplete. Build it again, or download it again.",
+      "otherChip": "This firmware is for another chip ({{theirs}}). This board has the {{chip}}.",
+      "nothingToStart": "This firmware has no program for this board: the {{chip}} starts from {{address}}, and there is none there.",
+      "needsMerged": "This firmware comes without the bootloader of the {{chip}}, and the chip does not start without it. Upload the merged .bin: the *.merged.bin that Arduino makes, or the one esptool merge-bin writes.",
+      "tooLarge": "This firmware is too large: {{size}}. This board takes {{max}} at most.",
+      "takesNone": "This board does not take firmware files."
     },
     "fileExplorer": {
       "workspace": "WORKSPACE",
@@ -74,6 +94,7 @@
       "unsavedChanges": "Unsaved changes",
       "unsavedSuffix": "unsaved",
       "emptyState": "Add a board to the canvas to start editing code.",
+      "emptyStateProgram": "Your program is kept. Add a board and it opens with it.",
       "confirmDelete": "Delete this file?",
       "status": {
         "running": "Running",
@@ -168,6 +189,7 @@
       "addComponentTitle": "Add Component",
       "add": "Add",
       "dismiss": "Dismiss",
+      "engineFailed": "The simulation of {{board}} stopped: {{reason}}",
       "removeBoard": "Remove board",
       "wireCount_one": "{{count}} wire",
       "wireCount_other": "{{count}} wires",
@@ -178,7 +200,11 @@
         "bodyWithWires_one": "This will remove the board from the workspace and {{count}} connected wire. This action cannot be undone.",
         "bodyWithWires_other": "This will remove the board from the workspace and {{count}} connected wires. This action cannot be undone.",
         "cancel": "Cancel",
-        "remove": "Remove"
+        "remove": "Remove",
+        "programStays": "Your program is kept. The next board you add opens with it.",
+        "programMoves": "Your program moves to {{board}}.",
+        "programGoes": "Your program is removed with this board: no other board here can take it.",
+        "otherLanguagesGo": "Its {{languages}} files are removed with it."
       },
       "boardOptions": "Board Options...",
       "flashToBoard": "Flash to real board",
@@ -191,6 +217,7 @@
       },
       "wifiPanel": "WiFi panel",
       "addNodeHere": "Add node here",
+      "wireInHand": "Tap a pin to connect, or an empty spot to bend the wire",
       "probeWire": "Add to scope",
       "probeNothing": "This wire carries no signal the scope can read yet. Connect it to a board pin, or run the circuit so the solver reports a voltage for it.",
       "dock": {
@@ -199,7 +226,8 @@
         "rotate": "Rotate (R)",
         "copy": "Copy board (Ctrl+C)",
         "paste": "Paste (Ctrl+V)"
-      }
+      },
+      "circuitCanvas": "Circuit canvas"
     },
     "componentPicker": {
       "title": "Add Component",
@@ -211,7 +239,7 @@
       "loading": "Loading components...",
       "noResults": "No components found",
       "clearFilters": "Clear filters",
-      "categoriesTree": "Component categories",
+      "categoriesTree": "Categories",
       "recentlyUsed": "Recently used",
       "searchResults": "Search results",
       "searchChip": "Search"
@@ -285,7 +313,10 @@
       "offsetTitle": "Volts at the centre of the row. A value typed here fixes the scale.",
       "couplingTitle": "Coupling: DC shows the signal with its bias, AC takes the mean away to show a small ripple on a bias",
       "triggerLevel": "Level:",
-      "triggerLevelTitle": "Volts the analog trigger channel must cross. Empty: the middle of each capture."
+      "triggerLevelTitle": "Volts the analog trigger channel must cross. Empty: the middle of each capture.",
+      "circuitNets": "Circuit nets",
+      "noNetsYet": "Run the circuit to list its nets here, or right-click a wire and choose \"Add to scope\".",
+      "noChannelsHintCircuit": "Click \"+ Add Channel\" to pick a net of the circuit, or right-click a wire and choose \"Add to scope\"."
     },
     "componentProps": {
       "close": "Close",
@@ -332,7 +363,9 @@
       "auto": "Auto",
       "clear": "Clear output",
       "close": "Close",
-      "empty": "No compilation output yet. Click Compile to start."
+      "empty": "No compilation output yet. Click Compile to start.",
+      "bluetooth": "Velxio does not simulate the Bluetooth of this board: the program will stop where it turns it on. WiFi does work.",
+      "bluetoothNoRadio": "The ESP32-P4 has no radio of its own, and Velxio does not simulate the Bluetooth of the chip beside it: turning it on will fail. WiFi does work."
     },
     "compileProgress": {
       "compiling": "Compiling {{board}}...",
@@ -377,7 +410,50 @@
         "message": "A file named \"{{name}}\" already exists. Overwrite?",
         "confirm": "Overwrite",
         "cancel": "Skip"
-      }
+      },
+      "title": "Board Options",
+      "memory": "Memory",
+      "partitionScheme": "Partition Scheme",
+      "flashSize": "Flash Size",
+      "imageGrows": "QEMU image grows",
+      "speed": "Speed",
+      "cpuFrequency": "CPU Frequency",
+      "flashFrequency": "Flash Frequency",
+      "flashMemory": "Flash Memory",
+      "flashMode": "Flash Mode",
+      "qemuBootWarning": "QEMU may fail to boot",
+      "externalPsram": "External PSRAM",
+      "disabled": "Disabled",
+      "enabled": "Enabled",
+      "debug": "Debug",
+      "debugLevel": "Core Debug Level",
+      "concurrency": "Concurrency",
+      "eventsCore": "Events Run On",
+      "arduinoCore": "Arduino Runs On",
+      "sameCore": "Both on same core",
+      "tools": "Tools",
+      "eraseFlash": "Erase Flash on Upload",
+      "eraseFlashHint": "Clear NVS and SPIFFS before the next run",
+      "partition": {
+        "default": "Default 4MB with SPIFFS (1.2MB APP / 1.5MB SPIFFS)",
+        "defaults_ffat": "Default 4MB with FATFS (1.2MB APP / 1.5MB FATFS)",
+        "min_spiffs": "Minimal SPIFFS (1.9MB APP with OTA / 190KB SPIFFS)",
+        "min_ffat": "Minimal FATFS (1.9MB APP with OTA / 190KB FATFS)",
+        "no_ota": "No OTA (2MB APP / 2MB SPIFFS)",
+        "no_fs": "No FS 4MB (2MB APP × 2)",
+        "huge_app": "Huge APP (3MB no OTA / 1MB SPIFFS)",
+        "large_spiffs": "Large SPIFFS (1.9MB APP / 1.4MB SPIFFS)"
+      },
+      "experimentalSize": "{{size}} (experimental)",
+      "debugOption": {
+        "none": "None",
+        "error": "Error",
+        "warn": "Warn",
+        "info": "Info",
+        "debug": "Debug",
+        "verbose": "Verbose"
+      },
+      "coreNumber": "Core {{number}}"
     },
     "pi": {
       "connected": "Connected",
@@ -474,7 +550,12 @@
       "appearance": "Appearance",
       "themeDark": "Dark",
       "themeLight": "Light",
-      "themeSystem": "Match system"
+      "themeSystem": "Match system",
+      "cut": "Cut",
+      "copy": "Copy",
+      "paste": "Paste",
+      "find": "Find",
+      "replace": "Replace"
     },
     "inspector": {
       "propertiesTab": "Properties",
@@ -503,33 +584,29 @@
       "compileFlash": "Compile & flash",
       "connectFlash": "Connect & flash",
       "connectCompileFlash": "Connect, compile & flash",
-      "noBuild": "This board has no compiled program yet — it will be compiled first, then flashed. Compiler output shows in the console below.",
-      "staleBuild": "The code changed since the last compile. The sketch will be recompiled before flashing so the board gets what you see in the editor.",
       "webIntro": "Flash over USB, right from the browser.",
-      "webHint": "Plug the board in via USB and click the button — your browser will ask which serial port to use. Close any other program using the port (serial monitors, IDEs) first.",
       "mpyTwoSteps": "This MicroPython project flashes in two steps: the MicroPython firmware is installed first if the board does not have it (about a minute), then your .py files are uploaded and the board reboots into main.py.",
       "mpyUnavailable": "MicroPython projects cannot be flashed to a real board from here.",
       "compiling": "Compiling the sketch...",
-      "compilingHint": "Flashing starts automatically when the build succeeds.",
       "flashingOn": "Flashing on {{port}}...",
       "success": "Flashed successfully in {{seconds}}s",
       "compileFailed": "Compilation failed — fix the errors below and try again. {{error}}",
+      "sourcesChanged": "The sketch changed during compilation, so that build is out of date. Recompile to flash the current code.",
       "noOutput": "(no output yet)",
       "dontUnplug": "Don't unplug the board while flashing.",
       "startOver": "Start over",
       "pickAnotherPort": "Pick another port",
       "retry": "Retry",
-      "retryCompile": "Recompile & flash",
       "cancel": "Cancel",
       "hide": "Hide",
       "paidOnlyTitle": "Flashing real boards is part of the paid Velxio Desktop license",
       "paidOnlyBody": "Uploading a sketch to a real USB-attached board is available with a Personal, Commercial or Enterprise license. The simulator itself stays free.",
       "seePlans": "See plans",
       "log": {
+        "compilingRevision": "Building for {{revision}} (flash only; the simulator keeps its own build)...",
         "compiling": "Compiling the sketch before flashing...",
         "recompiling": "Code changed since the last build — recompiling before flashing...",
-        "compiled": "Build OK in {{seconds}}s. Starting flash...",
-        "compilingRevision": "Building for {{revision}} (flash only; the simulator keeps its own build)..."
+        "compiled": "Build OK in {{seconds}}s. Starting flash..."
       },
       "downloadUf2": "Download .uf2",
       "downloadUf2Hint": "Prefer to copy the file yourself? Save the .uf2 and drop it on the board's USB drive (RPI-RP2 or RP2350).",
@@ -548,7 +625,45 @@
       },
       "revision": "Real board revision",
       "saveToDrive": "Copy to the board's drive",
-      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch."
+      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch.",
+      "noBuild": "This board has no compiled program yet — it will be compiled first, then flashed. Compiler output shows in the console below.",
+      "staleBuild": "The code changed since the last compile. The sketch will be recompiled before flashing so the board gets what you see in the editor.",
+      "webHint": "Plug the board in via USB and click the button — your browser will ask which serial port to use. Close any other program using the port (serial monitors, IDEs) first.",
+      "compilingHint": "Flashing starts automatically when the build succeeds.",
+      "retryCompile": "Recompile & flash",
+      "settings": {
+        "title": "Board settings",
+        "sourceProject": "Saved with this project",
+        "sourceDefaults": "Defaults for this board",
+        "change": "Change",
+        "changeLabel": "Change the board settings",
+        "flashValue": "{{size}}, {{mode}} at {{freq}} MHz",
+        "psramNone": "None",
+        "psramQuad": "Quad (QSPI)",
+        "psramOpi": "Octal (OPI)",
+        "suggestion": "Suggested settings for your board",
+        "suggestionAgent": "The agent suggests these settings for your board",
+        "useSuggestion": "Use these",
+        "keepCurrent": "Keep current",
+        "rebuild": "Settings saved. The program is rebuilt with them before it is flashed.",
+        "erase": "Erase the whole flash first",
+        "eraseHint": "Also deletes what the board kept: saved WiFi, files and preferences. Adds up to a minute.",
+        "key": {
+          "flash": "Flash",
+          "psram": "PSRAM",
+          "partitionScheme": "Partitions",
+          "flashSize": "Flash size",
+          "flashMode": "Flash mode",
+          "flashFreqMHz": "Flash speed",
+          "cpuFreqMHz": "CPU"
+        },
+        "partition": {
+          "app": "{{size}} for the program",
+          "appOta": "{{size}} for the program, with OTA updates",
+          "files": "{{size}} {{type}} for files",
+          "noFiles": "no space for files"
+        }
+      }
     },
     "world": {
       "title": "World",
@@ -575,82 +690,6 @@
       "startTitle": "Record the simulation to a video (pick this tab in the browser dialog)",
       "stopTitle": "Stop and download the video",
       "unsupported": "This browser cannot record the screen."
-    }
-  },
-  "about": {
-    "hero": {
-      "title": "About Velxio",
-      "subtitle": "A free, open-source embedded systems emulator — built by a single developer with a passion for hardware and open source."
-    },
-    "story": {
-      "heading": "The Story",
-      "p1": "Velxio started as a personal exploration into how microcontroller emulators work internally — CPU instructions, memory management, peripheral timing, and low-level architecture. What began as a learning project during a vacation quickly grew into something bigger.",
-      "p2": "The idea was simple: <strong>what if anyone could simulate Arduino, ESP32, and Raspberry Pi boards directly in the browser, without buying hardware, without installing toolchains, without cloud accounts?</strong>",
-      "p3": "Velxio v1 launched on Product Hunt and Hacker News, supporting Arduino Uno and Raspberry Pi Pico. The feedback from the maker and embedded community was incredible — and it pushed the project forward.",
-      "p4": "<strong>Velxio 2.0</strong> shipped with ESP32 emulation via QEMU (using the lcgamboa fork), a Raspberry Pi 3 running real Linux, RISC-V support for ESP32-C3, realistic sensor simulation (DHT22, HC-SR04, WS2812B NeoPixel), and 19 boards across 5 CPU architectures — all running real compiled code.",
-      "p5": "The v2 launch hit the <strong>front page of Hacker News for over 20 hours</strong>, reaching nearly 600 GitHub stars and thousands of visitors in less than 24 hours. It's now being used by students, professors, and makers around the world."
-    },
-    "howItWorks": {
-      "heading": "How It Works",
-      "avrRp2040Body": "Cycle-accurate emulation runs entirely in your browser using avr8js and rp2040js. No backend needed for simulation.",
-      "esp32Body": "Xtensa ESP32 and ESP32-S3 run on backend QEMU (lcgamboa fork) with real flash images, GPIO, ADC, and timers.",
-      "riscvBody": "ESP32-C3 (DevKit, XIAO, SuperMini) are emulated through the QEMU lcgamboa fork with libqemu-riscv32, the same backend pattern as Xtensa ESP32.",
-      "raspiBody": "Full ARM Cortex-A53 Linux via QEMU raspi3b — boots real Raspberry Pi OS and runs Python with RPi.GPIO."
-    },
-    "openSource": {
-      "heading": "Open Source Philosophy",
-      "lead": "Velxio is <strong>100% open source</strong> under the AGPLv3 license. No cloud dependency, no student accounts, no data leaving your network. Universities and bootcamps can deploy it on their own servers with a single Docker command and give every student access to a complete embedded development environment — for free.",
-      "creditsIntro": "The project builds on top of amazing open-source work from the community:",
-      "credits": {
-        "avr8js": "AVR8 CPU emulation by Wokwi",
-        "rp2040js": "RP2040 emulation by Wokwi",
-        "wokwiElements": "48+ visual electronic components by Wokwi",
-        "qemuLcgamboa": "ESP32 and Raspberry Pi QEMU emulation",
-        "arduinoCli": "Arduino compilation toolchain"
-      },
-      "inspiredBy": "Velxio was inspired by <a>Wokwi</a>, which is a fantastic tool. The goal of Velxio is to take a different path: fully open source, self-hostable, and supporting multiple heterogeneous boards in the same circuit."
-    },
-    "creator": {
-      "heading": "The Creator",
-      "role": "Application Architect @ IBM · Montevideo, Uruguay",
-      "bio1": "Application Architect with over 10 years of experience leading the development of large-scale enterprise ecosystems. Specialist in Generative AI (LLMs, RAG, LangChain), Cloud-Native architectures (OpenShift, Kubernetes), and certified Odoo ERP expert. Currently at IBM working on enterprise applications for the Uruguayan State Insurance Bank (BSE).",
-      "bio2": "Studied Computer Science Engineering at Universidad de Oriente in Cuba (2012-2017), then moved to Uruguay where he built a career spanning roles at Quanam (Odoo implementations for government institutions), and IBM (enterprise architecture for BPS and BSE).",
-      "bio3": "Programming and robotics enthusiast. Creator of other open-source projects including a <a>3D racing game running on an ESP32</a> (viral on Reddit with 40K+ views) and an iPod Classic clone for Raspberry Pi.",
-      "techStack": "Tech Stack"
-    },
-    "releases": {
-      "heading": "Recent releases",
-      "latest": "Latest",
-      "v3Tagline": "Retro CPUs, multi-board systems, full-circuit accuracy",
-      "v3Blurb": "Programmable Z80/8080/4004 retro CPUs with custom ROM, MicroSD and ePaper emulation, true multi-board UART/I2C/SPI interconnect, ESP32-CAM, full undo/redo, the complete ngspice WASM migration, an 88% smaller bundle, and 100+ new examples.",
-      "v25Tagline": "Arduino meets SPICE in your browser",
-      "v25Blurb": "Real-time analog circuit simulation via ngspice-WASM, wired to Arduino, ESP32 and Raspberry Pi Pico. 100+ SPICE-accurate components, live ammeters and voltmeters, 40 new analog/hybrid examples — co-simulated with your firmware.",
-      "v2Tagline": "Multi-board canvas, ESP32, Raspberry Pi 3",
-      "v2Blurb": "Full QEMU-driven ESP32 emulation with WiFi/BLE, Raspberry Pi 3B Linux, MicroPython support across Pico/ESP32, custom WASM chips, and a redesigned canvas with multi-board co-simulation.",
-      "readNotes": "Read the launch notes →"
-    },
-    "quote": {
-      "p1": "\"I studied Computer Science in Cuba from 2012 to 2017, and when I moved to Uruguay, the most common question was: <em>'How did you graduate as an engineer without internet, without a computer, without YouTube?'</em>",
-      "p2": "I only had 4 words for the answer: <strong>Perseverance! Perseverance! Perseverance! Perseverance!</strong>",
-      "p3": "There is no better motivation than not having a plan B.\""
-    },
-    "community": {
-      "heading": "Community & Press",
-      "stats": {
-        "githubStars": "GitHub Stars",
-        "countries": "Countries",
-        "supportedBoards": "Supported Boards",
-        "cpuArchitectures": "CPU Architectures"
-      },
-      "featuredOn": "Featured on:",
-      "press": {
-        "hackerNews": "Hacker News (Front Page)"
-      }
-    },
-    "cta": {
-      "title": "Ready to try Velxio?",
-      "subtitle": "No signup required. Runs 100% in your browser. Free and open source.",
-      "openEditor": "Open Editor"
     }
   },
   "tools": {

@@ -16,12 +16,12 @@ import type { ComponentMetadata } from '../types/component-metadata';
 import {
   useSimulatorStore,
   getBoardSimulator,
+  projectSdImage,
   replayProjectSensorValuesOnAttach,
 } from '../store/useSimulatorStore';
 import { useElectricalStore } from '../store/useElectricalStore';
-import { useEditorStore } from '../store/useEditorStore';
-import { buildProjectSdImage, decodeSdFiles } from '../utils/sdCardFiles';
 import { PartSimulationRegistry } from '../simulation/parts';
+import { userActs } from '../simulation/parts/userActs';
 import { dispatchSensorUpdate } from '../simulation/SensorUpdateRegistry';
 import { isPiBoardKind } from '../types/board';
 import { isKeyBindable, formatKeyLabel } from '../utils/keyButtonBindings';
@@ -33,6 +33,8 @@ import {
 } from '../simulation/PinResolver';
 import { boardPinGroupFor } from '../simulation/spice/boardPinGroups';
 import { traceDetailed } from '../simulation/PinTrace';
+import { isChipPart } from '../simulation/customChips/chipBackedParts';
+import { chipHome, chipHostBoard } from '../simulation/customChips/chipHome';
 import { withPartPinOwnership, releasePartPins } from '../simulation/partPinOwnership';
 import { getMixedModeScheduler } from '../simulation/spice/MixedModeScheduler';
 import { getBoardLogicFamily } from '../simulation/LogicFamilies';
@@ -76,6 +78,73 @@ interface DynamicComponentProps {
 }
 
 /**
+ * The simulator a part is attached to: the one of the board its pins reach.
+ * A part that reaches no board, or whose board has none yet, is handed the
+ * selected board's for want of one of its own. Null with no simulator at all.
+ */
+function simulatorOfPart(boardId: string | null, selected: unknown): unknown {
+  return (boardId === null ? undefined : getBoardSimulator(boardId)) ?? selected ?? null;
+}
+
+/**
+ * What attachEvents attached a part to: the board it found the part on (null:
+ * it reaches none) and the simulator it handed it. A chip on a canvas with
+ * several boards runs on the one its host picks (customChips/chipHome), which
+ * need not be the one found here, and has its other pins on lines to the
+ * rest: it is attached to each board that was there, with the simulator that
+ * board had.
+ *
+ * `pins` is there for a part that was handed no simulator: the stand-in it
+ * got in place of one carries the canvas's pin manager, and the parts that
+ * run on a stand-in reach each other through that object.
+ */
+type AttachedTo = (
+  { boardId: string | null; simulator: unknown } | { boards: Map<string, unknown> }
+) & { pins?: unknown };
+
+/** Each of these boards with the simulator it has now. */
+function simulatorsOf(boards: ReadonlyArray<{ id: string }>): Map<string, unknown> {
+  return new Map<string, unknown>(boards.map((b) => [b.id, getBoardSimulator(b.id)] as const));
+}
+
+/**
+ * Whether a part is to attach again. A part: when it would be handed another
+ * simulator now, its board's built anew, or the selected board's for the part
+ * that borrows it. A chip on several boards: when a board got a new simulator,
+ * or the board the chip runs on left the canvas. A board that leaves takes its
+ * wires with it, and a part that had one of them attaches again for that; of
+ * the chips with no wire to it, only the one that ran on it has lost anything.
+ * The others forget that board: the ids of the boards are used again, and the
+ * next one to come under its id is a new board, not that one built anew.
+ *
+ * A part that runs on the stand-in: also when the canvas has another pin
+ * manager than the one that came with it. Nothing else would tell it: no
+ * simulator before, none after, and the parts that attach from then on are
+ * handed the new one. A chip on several boards was handed the stand-in too
+ * when the selected board has no simulator, and runs on the board its host
+ * picked all the same: that one is on no stand-in, and a click on another
+ * board is nothing to it.
+ */
+function attachedToAnother(
+  partId: string,
+  at: AttachedTo,
+  canvas: { simulator: unknown; pinManager: unknown; boards: ReadonlyArray<{ id: string }> },
+): boolean {
+  const onTheStandIn = 'pins' in at && (!('boards' in at) || chipHostBoard(partId) === null);
+  if (onTheStandIn && canvas.pinManager !== at.pins) return true;
+  if (!('boards' in at)) return simulatorOfPart(at.boardId, canvas.simulator) !== at.simulator;
+  for (const [boardId, simulator] of at.boards) {
+    const now = getBoardSimulator(boardId);
+    if (now === simulator) continue;
+    if (now !== undefined || chipHostBoard(partId) === boardId) return true;
+    // With no simulator and still on the canvas it is between two of them
+    // (its kind is being changed), and the next one is to be seen.
+    if (!canvas.boards.some((b) => b.id === boardId)) at.boards.delete(boardId);
+  }
+  return false;
+}
+
+/**
  * Every part asks for a full wire recalculation the moment its pinInfo is
  * readable, and a project's parts become readable together: 71 parts meant
  * 71 back-to-back passes of the wire router on load. One pass per burst is
@@ -113,7 +182,6 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
 
   const handleComponentEvent = useSimulatorStore((s) => s.handleComponentEvent);
   const running = useSimulatorStore((s) => s.running);
-  const simulator = useSimulatorStore((s) => s.simulator);
   // Board-less SPICE circuits (digital / analog gallery) have no MCU to
   // run, so `running` is always false — but interactive parts like
   // slide-switches and pushbuttons should still show a pointer cursor
@@ -143,14 +211,35 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
   // compiled WASM yet. Board-less circuits never load a hex, so without this
   // fingerprint a chip compiled AFTER being dropped (file-explorer hammer)
   // stayed inert forever — attachEvents had nothing to re-trigger it. Keyed
-  // on sourceHash + wasm length so the debounced properties.attrs mirror from
-  // live sliders does NOT churn the effect.
+  // on sourceHash + the SDK version + wasm length so the debounced
+  // properties.attrs mirror from live sliders does NOT churn the effect, and
+  // a chip compiled again for a new SDK re-attaches even when its module
+  // came out the same size.
   const chipWasmFingerprint = useSimulatorStore((s) => {
     if (metadata.id !== 'custom-chip') return '';
     const c = s.components.find((cc) => cc.id === id);
     const p = (c?.properties ?? {}) as Record<string, unknown>;
-    return `${String(p.sourceHash ?? '')}:${String(p.wasmBase64 ?? '').length}`;
+    return `${String(p.sourceHash ?? '')}:${String(p.sdkVersion ?? '')}:${String(p.wasmBase64 ?? '').length}`;
   });
+
+  // What attachEvents last attached this part to, and a count that makes it
+  // attach again once that is no longer what it would be attached to. The
+  // selected board says nothing to a part that is on a board of its own: every
+  // part used to attach again whenever another board was selected (a click on
+  // it, or on a file of its program), and a chip that is attached again starts
+  // over, its registers lost.
+  const attachedTo = useRef<AttachedTo | null>(null);
+  const [simulatorEpoch, simulatorChanged] = useReducer((n: number) => n + 1, 0);
+  useEffect(
+    () =>
+      useSimulatorStore.subscribe((s) => {
+        const at = attachedTo.current;
+        if (at === null || !attachedToAnother(id, at, s)) return;
+        attachedTo.current = null;
+        simulatorChanged();
+      }),
+    [id],
+  );
 
   // Check if component is interactive (has simulation logic with attachEvents)
   const logic = PartSimulationRegistry.get(metadata.id || id.split('-')[0]);
@@ -193,6 +282,9 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
   // path (dispatch 'input' → part sim → emitPropertyChange → store) would
   // otherwise echo forever.
   const appliedPropsRef = useRef<Record<string, unknown>>({});
+  // Every key the element was given, by the mount or by the sync below: a key
+  // that later leaves the properties is put back to the part's default.
+  const givenKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!elementRef.current) return;
@@ -206,6 +298,8 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         // Assigning that string clobbers the element's live ImageData and
         // crashes wokwi-elements' firstUpdated (putImageData TypeError).
         if (key === 'imageData' && !(value instanceof ImageData)) return;
+        // The user has moved the drawing on, and the circuit has yet to follow.
+        if (userActs.ahead(id, key)) return;
         let coerced: any = value;
         if (typeof value === 'string') {
           const def = metadata.defaultValues?.[key];
@@ -221,6 +315,7 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         // the element as the number the simulation uses, not as the text
         // (velxio/velxio-prod#230); the change check below stays on the text.
         (elementRef.current as any)[key] = elementValueOf(metadata.id, key, coerced);
+        givenKeysRef.current.add(key);
         if (appliedPropsRef.current[key] !== coerced) {
           appliedPropsRef.current[key] = coerced;
           changed = true;
@@ -230,6 +325,27 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         console.warn(`Failed to set property ${key} on ${metadata.tagName}:`, error);
       }
     });
+
+    // A key that left the properties means the part's default again, as on a
+    // fresh mount: another project loaded over this part's id (parts are
+    // keyed by id), or Reset taking a live sensor value back out. The element
+    // used to keep the old value, so a custom chip loaded over one drawn as a
+    // breakout stayed a breakout while its project said classic. A key with
+    // no declared default keeps what it has.
+    for (const key of [...givenKeysRef.current]) {
+      if (Object.prototype.hasOwnProperty.call(properties, key)) continue;
+      givenKeysRef.current.delete(key);
+      delete appliedPropsRef.current[key];
+      const fallback = metadata.properties?.find((p) => p.name === key)?.defaultValue;
+      if (fallback === undefined) continue;
+      try {
+        (elementRef.current as any)[key] = elementValueOf(metadata.id, key, fallback);
+        changed = true;
+        if (typeof fallback === 'number') numericChanges[key] = fallback;
+      } catch (error) {
+        console.warn(`Failed to reset property ${key} on ${metadata.tagName}:`, error);
+      }
+    }
 
     // A bare property assignment is invisible to the part simulators: they
     // bind to DOM events ('input'/'change' — how the element's own knob
@@ -468,6 +584,8 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
 
     const element = document.createElement(metadata.tagName);
     element.id = id;
+    // A new element starts from its own defaults.
+    givenKeysRef.current = new Set();
 
     // Set initial properties
     Object.entries(properties).forEach(([key, value]) => {
@@ -477,6 +595,7 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         // (it crashes wokwi-elements' firstUpdated on mount).
         if (key === 'imageData' && !(value instanceof ImageData)) return;
         (element as any)[key] = elementValueOf(metadata.id, key, value);
+        givenKeysRef.current.add(key);
       } catch (error) {
         console.warn(`Failed to set initial property ${key}:`, error);
       }
@@ -538,6 +657,8 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       // included (finding multiboard-chip-owner-first-wire; a supply wire
       // is usually drawn first). A rail is a numbered pin below zero in the
       // trace; only when no signal pin reaches any board does a rail decide.
+      // A pin on the output of a chip is on the board that chip lives on
+      // (customChips/chipHome): its levels are on no other's PinManager.
       const { piBoardId, wiredBoardId } = (() => {
         const st = useSimulatorStore.getState();
         const ownPins = new Set<string>();
@@ -547,10 +668,12 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         }
         let signalBoardId: string | null = null;
         let railBoardId: string | null = null;
+        let chipBoardId: string | null = null;
         let piSignalBoardId: string | null = null;
         let piRailBoardId: string | null = null;
         for (const pinName of ownPins) {
-          const { boardId, arduinoPin } = traceDetailed(st, id, pinName, 0);
+          const { boardId, arduinoPin, chipId } = traceDetailed(st, id, pinName, 0);
+          if (chipId !== undefined && st.boards.length > 1) chipBoardId ??= chipHome(st, chipId);
           const board = boardId ? st.boards.find((b) => b.id === boardId) : undefined;
           if (!board) continue;
           const pi = isPiBoardKind(board.boardKind);
@@ -563,25 +686,31 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
           }
         }
         if (piSignalBoardId) return { piBoardId: piSignalBoardId, wiredBoardId: piSignalBoardId };
-        if (signalBoardId) return { piBoardId: null, wiredBoardId: signalBoardId };
+        if (signalBoardId ?? chipBoardId) return { piBoardId: null, wiredBoardId: signalBoardId ?? chipBoardId };
         if (piRailBoardId) return { piBoardId: piRailBoardId, wiredBoardId: piRailBoardId };
         return { piBoardId: null, wiredBoardId: railBoardId };
       })();
-      const piSimulator = piBoardId ? (getBoardSimulator(piBoardId) ?? null) : null;
+      // The board this part is on: a Pi it reaches is the board it is wired to.
+      const partBoardId = piBoardId ?? wiredBoardId;
 
       // Route the part to the simulator of the board it is actually WIRED
-      // to. The legacy store `simulator` is the shared AVR instance: handing
+      // to. The legacy store `simulator` is the selected board's: handing
       // it to a part on an ESP32 board silently voided every direct analog
       // injection — setAdcVoltage() hit the AVR branch, GPIO 32-39 fell
       // outside its 14-19 window, and the part (analog-joystick was the
       // reported one) read 0 forever while pots survived only via the SPICE
       // solve. getBoardSimulator() returns the per-board shim (ESP32 bridge
       // shim, RP2040, AVR) that partUtils' dispatch understands.
-      const wiredSimulator = wiredBoardId ? getBoardSimulator(wiredBoardId) ?? null : null;
+      const canvas = useSimulatorStore.getState();
+      const ownSimulator = simulatorOfPart(partBoardId, canvas.simulator);
+      attachedTo.current = {
+        ...(canvas.boards.length > 1 && isChipPart(metadata.id)
+          ? { boards: simulatorsOf(canvas.boards) }
+          : { boardId: partBoardId, simulator: ownSimulator }),
+        ...(ownSimulator === null ? { pins: canvas.pinManager } : {}),
+      };
       const stubSimulator =
-        piSimulator ??
-        wiredSimulator ??
-        simulator ??
+        (ownSimulator as any) ??
         ({
           setPinState: () => {},
           isRunning: () => false,
@@ -591,11 +720,10 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
           // shared flat PinManager that SimulatorCanvas subscribes LEDs to, so
           // both sides talk on the same numeric/synthetic pin ids. Falls back
           // to a no-op only if even that isn't ready yet.
-          pinManager:
-            (useSimulatorStore.getState().pinManager as any) ?? {
-              onPinChange: () => () => {},
-              triggerPinChange: () => {},
-            },
+          pinManager: (canvas.pinManager as any) ?? {
+            onPinChange: () => () => {},
+            triggerPinChange: () => {},
+          },
         } as any);
       // Helper to find Arduino pin connected to a component pin.
       // Traces through electrically-transparent passive components so that a
@@ -631,9 +759,11 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       // change vs the legacy path. Phase 1+ will swap in a SPICE-resolved
       // implementation that watches node voltages and threshold-converts
       // to logic states.
+      // The board whose levels the resolvers read: the part's own, and the
+      // selected one only for a part that reaches none.
       const simState = useSimulatorStore.getState();
       const ownerBoard =
-        simState.boards.find((b) => b.id === simState.activeBoardId) ?? null;
+        simState.boards.find((b) => b.id === (partBoardId ?? simState.activeBoardId)) ?? null;
       const ownerBoardVcc =
         (ownerBoard && boardPinGroupFor(ownerBoard.boardKind).vcc) ?? 5;
       const getPinResolver = (componentPinName: string): PinResolver | null => {
@@ -699,13 +829,14 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       };
 
       // microSD auto-copy (free, Wokwi model): bake the project's workspace
-      // files into a FAT16 image the card serves over SD-over-SPI. Paid uploads
-      // (the "SD Card" panel) will merge into this list in a later phase.
+      // files, and the user's own from the "SD Card" panel (paid), into a FAT16
+      // image the card serves over SD-over-SPI.
       if (metadata.id === 'microsd-card') {
         try {
-          const uploaded = decodeSdFiles(properties.sdFiles); // paid uploads (if any)
-          (el as unknown as { sdImageData?: Uint8Array }).sdImageData =
-            buildProjectSdImage(useEditorStore.getState().files, uploaded);
+          (el as unknown as { sdImageData?: Uint8Array }).sdImageData = projectSdImage(
+            wiredBoardId,
+            properties.sdFiles,
+          );
         } catch (e) {
           console.warn('[microsd] SD image build failed:', e);
         }
@@ -719,7 +850,7 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       releasePartPins(id);
       const ownedSimulator = withPartPinOwnership(
         stubSimulator,
-        piBoardId ?? wiredBoardId ?? useSimulatorStore.getState().activeBoardId ?? null,
+        partBoardId ?? useSimulatorStore.getState().activeBoardId ?? null,
         id,
         metadata.id,
       );
@@ -732,13 +863,13 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       // got a blank white page, on a canvas they could no longer edit to undo
       // it. One missing identifier should cost one dead part, not the app.
       try {
-        cleanupSimulationEvents = logic.attachEvents(
+        cleanupSimulationEvents = userActs.attach(piBoardId ?? wiredBoardId, logic, [
           el,
           ownedSimulator,
           getArduinoPin,
           id,
           getPinResolver,
-        );
+        ]);
       } catch (e) {
         console.error(`[part] ${metadata.id} (${id}) failed to attach:`, e);
         cleanupSimulationEvents = undefined;
@@ -753,13 +884,14 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
     }
 
     return () => {
+      attachedTo.current = null;
       if (cleanupSimulationEvents) cleanupSimulationEvents();
       releasePartPins(id);
 
       el.removeEventListener('button-press', onButtonPress);
       el.removeEventListener('button-release', onButtonRelease);
     };
-  }, [id, handleComponentEvent, metadata.id, simulator, hexEpoch, wireFingerprint, chipWasmFingerprint]);
+  }, [id, handleComponentEvent, metadata.id, simulatorEpoch, hexEpoch, wireFingerprint, chipWasmFingerprint]);
 
   // The wrapper uses `onMouseDownCapture` (not `onMouseDown`) so it sees
   // the mousedown BEFORE the inner wokwi-element. Interactive wokwi parts
@@ -799,6 +931,21 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
         transformOrigin: 'center center',
       }}
       onMouseDownCapture={handleMouseDown}
+      // Bubble phase, after the element has handled the press: a part that
+      // owns its pointer (handleMouseDown lets the press reach it while the
+      // simulation runs) must not hand it on to the canvas, which pans on any
+      // left press that reaches it. Dragging a slide potentiometer or a
+      // joystick, or a click on a pushbutton that moved a pixel, panned the
+      // whole canvas (velxio#418). Stopping it in the capture phase instead
+      // would starve the element: this runs only once it is done. Left button
+      // only: the canvas pans on a middle or right drag anywhere, parts included.
+      onMouseDown={(e) => {
+        if (!interactionRunning || e.button !== 0) return;
+        const target = e.target as HTMLElement & { ownsPointer?: boolean };
+        if (tagOwnsPointer(target.tagName?.toLowerCase() ?? '') || target.ownsPointer === true) {
+          e.stopPropagation();
+        }
+      }}
       // Capture phase: interactive parts (pushbutton, switch, pot) stop
       // propagation in their own handlers, which would otherwise swallow the
       // right click before the canvas ever saw it.

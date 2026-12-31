@@ -5,8 +5,9 @@ import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import type { AutoSaveState } from '../../hooks/useAutoSaveProject';
 import type { WorkspaceFile } from '../../store/useEditorStore';
 import { useSimulatorStore, keepWireShapes } from '../../store/useSimulatorStore';
+import { boardlessProgram } from '../../utils/boardlessSketch';
 import { useOscilloscopeStore } from '../../store/useOscilloscopeStore';
-import { installChipFileSync, ensureChipWasm, flushChipFileSync } from '../../services/chipFiles';
+import { installChipFileSync, ensureChipWasm, flushChipFileSync, chipCompileLogger } from '../../services/chipFiles';
 import { getChipActions, getChipActionsVersion, subscribeChipActions } from '../../lib/chipActions';
 import { fileIconFor, getFileIconsVersion, subscribeFileIcons } from '../../lib/fileIcons';
 import type { BoardKind } from '../../types/board';
@@ -15,6 +16,7 @@ import { importProjectFile, PROJECT_FILE_ACCEPT } from '../../utils/importProjec
 import { retargetBoardWires } from '../../utils/wokwiZip';
 import { showMessageDialog, showConfirmDialog } from '../../store/useMessageDialogStore';
 import { registerEditorCommand } from '../../lib/editorCommands';
+import { cancelDeferredStart } from '../../lib/instantEngine';
 import './FileExplorer.css';
 
 /** Neutral chip glyph for overlay-registered boards without a bespoke icon. */
@@ -439,6 +441,17 @@ function buildTreeRows(
   return rows;
 }
 
+/** A folder with this many files, inside `world/`, starts closed. */
+const FOLDER_OF_MANY = 10;
+
+/**
+ * Whether a folder starts closed: a page with a library in a folder of its own
+ * (`world/bench/`) opens on the few files somebody wrote for it. The folders
+ * of a sketch are somebody's own, however many files they have: they are seen.
+ */
+const startsClosed = (path: string, files: WorkspaceFile[]) =>
+  path.startsWith('world/') && files.filter((f) => f.name.startsWith(`${path}/`)).length >= FOLDER_OF_MANY;
+
 /** Display name of a possibly-nested file: its basename. */
 const fileBasename = (name: string) => name.slice(name.lastIndexOf('/') + 1);
 
@@ -504,8 +517,15 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
       // warn in the console if the project references uninstalled libs.
       if (result.kind === 'zip') {
         const { loadFiles } = useEditorStore.getState();
-        const { setComponents, setWires, setBoardType, setBoardPosition, stopSimulation } =
+        const { setComponents, setWires, setBoardType, setBoardPosition, stopSimulation, stopBoard } =
           useSimulatorStore.getState();
+        // As in the toolbar's importer: every board that runs, not only the
+        // selected one, and every start that still waits, since the circuit
+        // under all of them is replaced.
+        for (const b of useSimulatorStore.getState().boards) {
+          if (b.running) stopBoard(b.id);
+          else cancelDeferredStart(b.id);
+        }
         stopSimulation();
         // As in the toolbar's importer: the old circuit's scope channels would
         // follow the new one's same-named pins (velxio/velxio-prod#119).
@@ -658,9 +678,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
 
   const compileChipNow = useCallback(async (chipId: string) => {
     setChipCompileState((s) => ({ ...s, [chipId]: 'busy' }));
-    const r = await ensureChipWasm(chipId, (type, message) => {
-      if (type === 'error') console.warn(`[custom-chip] ${message}`);
-    });
+    // Into the compile console, under the chip's own section, as the
+    // toolbar's Compile writes it: the compiler's errors are what the student
+    // needs, and the console marks their lines in chip.c.
+    const r = await ensureChipWasm(chipId, chipCompileLogger(chipId));
     setChipCompileState((s) => ({ ...s, [chipId]: r.ok ? 'ok' : (r.error ?? 'error') }));
   }, []);
 
@@ -685,8 +706,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
   const [newFolderName, setNewFolderName] = useState('');
   // Collapsed state per board ID
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  // Collapsed folders, keyed `${groupId}:${folderPath}`
+  // Folders somebody closed (true) or opened (false), keyed `${groupId}:${folderPath}`.
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  // The others: closed or not when they were first in sight, whatever is added to them later.
+  const foldersAtFirst = useRef<Record<string, boolean>>({});
 
   const renameInputRef = useRef<HTMLInputElement>(null);
   const sectionRenameInputRef = useRef<HTMLInputElement>(null);
@@ -785,10 +808,18 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
     (fileId: string, boardId: string, groupId: string) => {
       if (boardId !== activeBoardId) {
         switchToBoard(boardId, groupId);
+      } else if (groupId !== activeGroupId) {
+        // Opening a chip's file makes the chip's group active and leaves the
+        // board active (switchToChip). A click on that board's sketch then
+        // changed no board, kept the chip's group, and opened a file the
+        // editor could not find in it: the editor came up blank, and what was
+        // typed there was lost. The board is already the active one, so only
+        // its group comes back.
+        setActiveGroup(groupId);
       }
       openFile(fileId);
     },
-    [activeBoardId, switchToBoard, openFile],
+    [activeBoardId, activeGroupId, switchToBoard, setActiveGroup, openFile],
   );
 
   // Chip program groups aren't tied to a board — switching to one just makes
@@ -883,16 +914,36 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
     setContextMenu(null);
   };
 
+  const isFolderClosed = (groupId: string, path: string, files: WorkspaceFile[]): boolean => {
+    const key = `${groupId}:${path}`;
+    if (collapsedFolders[key] !== undefined) return collapsedFolders[key];
+    const first = (foldersAtFirst.current[key] ??= startsClosed(path, files));
+    // The project opened before this one had many files there, and this one has few.
+    if (first && !startsClosed(path, files)) return false;
+    // The file on screen is never hidden, and its folder stays open when another file is opened:
+    // the list must not move under the pointer.
+    if (first && files.some((f) => f.id === activeFileId && f.name.startsWith(`${path}/`))) foldersAtFirst.current[key] = false;
+    return foldersAtFirst.current[key];
+  };
+
+  /** Opens a folder and the ones it is in, so that what was just made in it is seen. */
+  const showInside = useCallback((groupId: string | null, path: string) => {
+    const above = path.split('/').map((_, i, names) => `${groupId}:${names.slice(0, i + 1).join('/')}`);
+    if (path) setCollapsedFolders((prev) => ({ ...prev, ...Object.fromEntries(above.map((key) => [key, false])) }));
+  }, []);
+
   const commitCreateFolder = useCallback(() => {
     const name = newFolderName.trim().replace(/^\/+|\/+$/g, '');
-    if (name) createFolder(creatingFolderParent ? `${creatingFolderParent}/${name}` : name);
+    if (name) {
+      createFolder(creatingFolderParent ? `${creatingFolderParent}/${name}` : name);
+      showInside(creatingFolderInGroup, creatingFolderParent);
+    }
     setCreatingFolderInGroup(null);
     setNewFolderName('');
-  }, [newFolderName, creatingFolderParent, createFolder]);
+  }, [newFolderName, creatingFolderInGroup, creatingFolderParent, createFolder, showInside]);
 
-  const toggleFolder = (groupId: string, path: string) => {
-    const key = `${groupId}:${path}`;
-    setCollapsedFolders((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleFolder = (groupId: string, path: string, open: boolean) => {
+    setCollapsedFolders((prev) => ({ ...prev, [`${groupId}:${path}`]: open }));
   };
 
   const handleDeleteFolder = (boardId: string, groupId: string, path: string) => {
@@ -920,11 +971,14 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
 
   const commitCreateFile = useCallback(() => {
     const name = newFileName.trim().replace(/^\/+/, '');
-    if (name) createFile(creatingParentPath ? `${creatingParentPath}/${name}` : name);
+    if (name) {
+      createFile(creatingParentPath ? `${creatingParentPath}/${name}` : name);
+      showInside(creatingInGroup, creatingParentPath);
+    }
     setCreatingInGroup(null);
     setCreatingParentPath('');
     setNewFileName('');
-  }, [newFileName, creatingParentPath, createFile]);
+  }, [newFileName, creatingInGroup, creatingParentPath, createFile, showInside]);
 
   const toggleCollapse = (boardId: string) => {
     setCollapsed((prev) => ({ ...prev, [boardId]: !prev[boardId] }));
@@ -1108,7 +1162,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
                   {buildTreeRows(
                     groupFiles,
                     folderGroups[groupId] ?? [],
-                    (p) => !!collapsedFolders[`${groupId}:${p}`],
+                    (p) => isFolderClosed(groupId, p, groupFiles),
                   ).map((row) => {
                     if (row.kind === 'folder') {
                       return (
@@ -1116,7 +1170,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
                           key={`folder:${row.path}`}
                           className="file-explorer-item fe-file-item fe-folder-item"
                           style={{ '--fe-depth': row.depth } as React.CSSProperties}
-                          onClick={() => toggleFolder(groupId, row.path)}
+                          onClick={() => toggleFolder(groupId, row.path, row.open)}
                           title={row.path}
                         >
                           <span className="fe-folder-chevron">
@@ -1493,7 +1547,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
         {/* Fallback: nothing on the canvas yet */}
         {boards.length === 0 && customChipComponents.length === 0 && (
           <div style={{ color: 'var(--wb-9)', fontSize: 11, padding: '12px 12px', lineHeight: 1.5 }}>
-            {t('editor.fileExplorer.emptyState')}
+            {/* A removed board leaves its program on the canvas (#657). */}
+            {boardlessProgram() !== null
+              ? t('editor.fileExplorer.emptyStateProgram')
+              : t('editor.fileExplorer.emptyState')}
           </div>
         )}
       </div>

@@ -10,6 +10,8 @@
  *      and pushes voltages into MCU ADCs.
  *   3. connectMcuEdgesToService — MCU pin transitions trigger
  *      scheduler.alterSource + republish via the service.
+ *   4. connectReadBack — what a program reads on one pin right after it
+ *      moved another, from a solver of its own.
  *
  * Replaces the old EditorPage useEffect that chained the legacy
  * wireElectricalSolver + connectLegacySolverToMixedMode +
@@ -31,12 +33,14 @@ import {
 } from './CircuitSimulationService';
 import { connectAnalogInputsToMcu } from './connectAnalogInputsToMcu';
 import { connectDigitalInputsToMcu } from './connectDigitalInputsToMcu';
+import { connectResetPinsToMcu } from './connectResetPinsToMcu';
 import { connectChipInputsToSolve } from './connectChipInputsToSolve';
 import { connectMcuEdgesToService } from './connectMcuEdgesToService';
-import { setElectricalResolveHook } from './electricalResolveHook';
+import { setCircuitSettledHook, setElectricalResolveHook } from './electricalResolveHook';
 import { startAnalogScopeFeed } from './analogScopeFeed';
 import { pickSolverError, startSolverFaultReporter } from './solverFaultReporter';
 import { collectPinStates } from './collectPinStates';
+import { connectReadBack } from '../readBack/connectReadBack';
 
 /**
  * Adapt useElectricalStore to the ElectricalStorePort. Every field of the
@@ -61,10 +65,16 @@ export function createElectricalStorePort(): ElectricalStorePort {
         stepAtS: snapshot.stepAtS,
         scopeWaveforms: snapshot.scopeWaveforms,
         converged: snapshot.warnings.length === 0,
-        error: pickSolverError(snapshot.warnings),
+        // A deck with no part pin on a net has nothing to solve: a project
+        // still loading (its parts arrive before its wires) solved that way
+        // and ngspice's "There are no vectors currently active" showed as
+        // "— solver error" on every meter until the real deck came
+        // (velxio/velxio-prod#270). It is no reading yet, not a fault.
+        error: snapshot.pinNetMap.size === 0 ? null : pickSolverError(snapshot.warnings),
         lastSolveMs: 0,
         submittedNetlist: '',
         sourcedNets: snapshot.sourcedNets,
+        netHold: snapshot.netHold,
       });
     },
   };
@@ -102,8 +112,10 @@ export function startSimulation(): () => void {
   const unsubService = service.start();
   const unsubAdc = connectAnalogInputsToMcu();
   const unsubDigitalIn = connectDigitalInputsToMcu();
+  const unsubResetPins = connectResetPinsToMcu();
   const unsubChipIn = connectChipInputsToSolve();
   const unsubEdges = connectMcuEdgesToService(service);
+  const unsubReadBack = connectReadBack();
   // Bridge transient captures into the oscilloscope's analog channels. Costs
   // nothing until the user actually probes a wire: with no analog channel it
   // forces no transient and runs no timer.
@@ -137,6 +149,8 @@ export function startSimulation(): () => void {
       void service.tick();
     }, RESOLVE_THROTTLE_MS - (now - lastResolveAt));
   });
+
+  setCircuitSettledHook(() => service.whenPublished());
 
   // Phase 1d #16 — debug helper. Call `__spiceDebug()` from DevTools
   // to get a snapshot of the simulation state (analysis mode, voltage
@@ -203,6 +217,7 @@ export function startSimulation(): () => void {
 
   return () => {
     setElectricalResolveHook(null);
+    setCircuitSettledHook(null);
     unsubAnalogScope();
     unsubFault();
     if (trailingResolve !== null) {
@@ -210,9 +225,12 @@ export function startSimulation(): () => void {
       trailingResolve = null;
     }
     unsubService();
+    service.stop();
     unsubAdc();
     unsubDigitalIn();
+    unsubResetPins();
     unsubChipIn();
     unsubEdges();
+    unsubReadBack();
   };
 }

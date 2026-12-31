@@ -19,6 +19,9 @@ import {
   __setSchedulerSolverFactoryForTests,
 } from '../simulation/spice/MixedModeScheduler';
 import { FakeSolverAdapter } from '../simulation/spice/adapters/FakeSolverAdapter';
+import { startSimulation } from '../simulation/spice/start';
+import { setSupplyCuts } from '../simulation/supplyCuts';
+import { circuitSettled } from '../simulation/spice/electricalResolveHook';
 
 // Tracks unsubscribe handles + services so afterEach can fully shut
 // the orchestrator down. Two leaks fixed together:
@@ -149,6 +152,31 @@ describe('CircuitSimulationService — orchestration', () => {
     expect(elec.snapshots[0]?.nodeVoltages.vcc_rail).toBeCloseTo(5);
   });
 
+  it('solves the running circuit without the supply pads that a program has switched off', async () => {
+    const deckWith = async (dead: string[]): Promise<string> => {
+      const fake = new FakeSolverAdapter({ vectors: {} });
+      __setSchedulerSolverFactoryForTests(() => fake);
+      setSupplyCuts({ deadPads: (id) => (id === 'uno' ? dead : []), isDark: () => false });
+      const service = new CircuitSimulationService(
+        makeSimStore(simpleBoardWithBoard).port,
+        makeElectricalStore().port,
+        getMixedModeScheduler() as unknown as MixedModeSchedulerPort,
+        { collectBoardPinStates: () => ({}) },
+      );
+      startTracked(service);
+      await until(() => expect(fake.calls.loadCircuit.length).toBe(1));
+      service.stop();
+      __resetMixedModeScheduler();
+      return fake.calls.loadCircuit[0]!;
+    };
+    try {
+      expect(await deckWith([])).toMatch(/^R_r1 .*\bvcc_rail\b/m);
+      expect(await deckWith(['5V'])).not.toMatch(/^R_r1 .*\bvcc_rail\b/m);
+    } finally {
+      setSupplyCuts(null);
+    }
+  });
+
   it('extracts branch currents from i(v_*) vectors', async () => {
     const fake = new FakeSolverAdapter({
       vectors: { 'v(vcc_rail)': 5, 'i(v_vcc_rail)': -0.005 },
@@ -258,6 +286,31 @@ describe('CircuitSimulationService — orchestration', () => {
     sim.set({ components: [{ id: 'c', metadataId: 'resistor', properties: {} }] });
     await new Promise((r) => setTimeout(r, 100));
     expect(fake.calls.solve.length).toBe(2); // initial + 1 trailing
+  });
+
+  it('says when what has been asked of it by now is published, and not before', async () => {
+    const fake = new FakeSolverAdapter({ vectors: { 'v(vcc_rail)': 5 }, solveDelayMs: 15 });
+    __setSchedulerSolverFactoryForTests(() => fake);
+    const sim = makeSimStore(simpleBoardWithBoard);
+    const elec = makeElectricalStore();
+    const service = new CircuitSimulationService(
+      sim.port,
+      elec.port,
+      getMixedModeScheduler() as unknown as MixedModeSchedulerPort,
+      { collectBoardPinStates: () => ({}) },
+    );
+    startTracked(service);
+    await service.whenPublished();
+    expect(elec.snapshots).toHaveLength(1);
+    // The change of a part, as a press makes it: its solve counts from the moment of the change on.
+    sim.set({ components: [{ id: 'r1', metadataId: 'resistor', properties: { value: '2k' } }] });
+    const published = service.whenPublished();
+    expect(elec.snapshots).toHaveLength(1);
+    await published;
+    expect(elec.snapshots).toHaveLength(2);
+    // Nothing to wait for.
+    await service.whenPublished();
+    expect(fake.calls.solve).toHaveLength(2);
   });
 
   it('publishes .tran waveforms when analysis is transient', async () => {
@@ -842,6 +895,50 @@ describe('a publish window never outlives the deck it was recorded on', () => {
   });
 });
 
+describe('CircuitSimulationService — the end', () => {
+  it('publishes nothing of what it was solving when it was stopped', async () => {
+    const fake = new FakeSolverAdapter({ vectors: { 'v(vcc_rail)': 5 }, solveDelayMs: 20 });
+    __setSchedulerSolverFactoryForTests(() => fake);
+    const sim = makeSimStore(simpleBoardWithBoard);
+    const elec = makeElectricalStore();
+    const service = new CircuitSimulationService(
+      sim.port,
+      elec.port,
+      getMixedModeScheduler() as unknown as MixedModeSchedulerPort,
+      { collectBoardPinStates: () => ({ '5V': { type: 'digital', v: 5 } }) },
+    );
+    startTracked(service);
+    await until(() => expect(fake.calls.solve.length).toBe(1));
+    void service.tick();
+    service.stop();
+    await until(() => expect(getMixedModeScheduler().getLastResult()).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(elec.snapshots).toEqual([]);
+    expect(fake.calls.loadCircuit.length).toBe(1);
+  });
+
+  it('comes with the end of the simulation that mounted it', async () => {
+    const page = {} as { __spiceDebug(): { edgePath: object } };
+    vi.stubGlobal('window', page);
+    __setSchedulerSolverFactoryForTests(() => new FakeSolverAdapter({ solveDelayMs: 15 }));
+    const asked = vi.spyOn(CircuitSimulationService.prototype, 'whenPublished');
+    // Whoever waits for the circuit asks the simulation that is mounted, and none without one.
+    await circuitSettled();
+    expect(asked).not.toHaveBeenCalled();
+    const end = startSimulation();
+    await circuitSettled();
+    expect(asked).toHaveBeenCalledTimes(1);
+    end();
+    await circuitSettled();
+    expect(asked).toHaveBeenCalledTimes(1);
+    asked.mockRestore();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(page.__spiceDebug().edgePath).toMatchObject({ stopped: true });
+    log.mockRestore();
+    vi.unstubAllGlobals();
+  });
+});
+
 describe('CircuitSimulationService — error handling', () => {
   it('logs but does not throw when solver fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -862,8 +959,7 @@ describe('CircuitSimulationService — error handling', () => {
       { collectBoardPinStates: () => ({}) },
     );
     startTracked(service);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(warn).toHaveBeenCalled();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
     expect(elec.snapshots.length).toBe(0); // no publish on failure
     expect(calls).toBeGreaterThan(0);
     warn.mockRestore();

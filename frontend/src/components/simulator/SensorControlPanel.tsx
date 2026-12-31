@@ -6,6 +6,7 @@
  * directly into the running simulation via SensorUpdateRegistry.
  */
 
+import { DropdownSelect } from '../ui/DropdownSelect';
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type SensorControl, type SliderControl, LOG_SLIDER_STEPS, logSliderToValue, logValueToSlider, getSensorControlForComponent, projectSensorValues, sliderInput, nearestOption } from '../../simulation/sensorControlConfig';
@@ -15,6 +16,7 @@ import {
   getLastSensorValues,
   replayProjectSensorValues,
 } from '../../simulation/SensorUpdateRegistry';
+import { userActs } from '../../simulation/parts/userActs';
 import './SensorControlPanel.css';
 
 interface SensorControlPanelProps {
@@ -99,11 +101,11 @@ export const SensorControlPanel: React.FC<SensorControlPanelProps> = ({
   const handleSlider = (key: string, raw: string) => {
     const v = parseFloat(raw);
     setValues((prev) => ({ ...prev, [key]: v }));
-    dispatchSensorUpdate(componentId, { [key]: v });
+    userActs.act(componentId, () => dispatchSensorUpdate(componentId, { [key]: v }), key);
   };
 
   const handleButton = (key: string) => {
-    dispatchSensorUpdate(componentId, { [key]: true });
+    userActs.act(componentId, () => dispatchSensorUpdate(componentId, { [key]: true }));
   };
 
   // ── Render helpers ────────────────────────────────────────────────────────
@@ -138,7 +140,7 @@ export const SensorControlPanel: React.FC<SensorControlPanelProps> = ({
           <input
             id={id}
             type="checkbox"
-            className="sensor-check"
+            className="ui-checkbox sensor-check"
             checked={Number(val) >= 0.5}
             onChange={(e) => handleSlider(sc.key, e.target.checked ? '1' : '0')}
           />
@@ -153,18 +155,18 @@ export const SensorControlPanel: React.FC<SensorControlPanelProps> = ({
           <label className="sensor-control-label-wide" htmlFor={id}>
             {sc.label}
           </label>
-          <select
+          <DropdownSelect
             id={id}
             className="sensor-select"
             value={current ? String(current.value) : ''}
-            onChange={(e) => handleSlider(sc.key, e.target.value)}
+            onValueChange={(value) => handleSlider(sc.key, value)}
           >
             {input.options.map((o) => (
               <option key={o.value} value={String(o.value)}>
                 {o.label}
               </option>
             ))}
-          </select>
+          </DropdownSelect>
         </div>
       );
     }

@@ -86,15 +86,26 @@ export interface OscRun {
  * transition), while a transient capture arrives as a dense block on every
  * re-solve. Sharing the digital cap would let one busy net evict every other
  * channel's history within a second.
+ *
+ * A capture replaces the last one (pushAnalogBlock), so the cap bounds one
+ * capture, and it is high enough to keep a whole one: the draw reduces the
+ * part of it in the window by pixel column at whatever time base. At 2000
+ * the store reduced every capture by sample index first, and the book's
+ * debounce capture (32 800 points over 0.2 s) lost its 0.25 ms bounces at
+ * 10 ms/div and left a 1 ms window a handful of points
+ * (velxio/velxio-prod#304).
  */
-export const ANALOG_MAX_SAMPLES = 2_000;
+export const ANALOG_MAX_SAMPLES = 50_000;
 
 /**
  * Reduce a capture to at most `limit` points by min/max pairs.
  *
  * Plain stride sampling would drop the peak of a spike between two strides and
  * quietly redraw the waveform as smooth. Taking BOTH extremes of each bucket
- * keeps the envelope, which is what a scope trace is for.
+ * keeps the envelope, which is what a scope trace is for. The buckets are
+ * equal stretches of TIME: ngspice's step shrinks around every edge, and
+ * buckets of equal sample counts spent the points on the edges and left the
+ * flat stretches a point or two (velxio/velxio-prod#304).
  */
 export function decimateMinMax(
   timesMs: number[],
@@ -109,23 +120,37 @@ export function decimateMinMax(
     return out;
   }
   const buckets = Math.max(1, Math.floor(limit / 2));
-  const width = n / buckets;
+  const t0 = timesMs[0]!;
+  const span = timesMs[n - 1]! - t0;
+  // Equal stretches of time; a capture with no time span falls back to equal
+  // shares of the samples.
+  const bucketOf =
+    span > 0
+      ? (i: number) => Math.min(buckets - 1, Math.floor(((timesMs[i]! - t0) / span) * buckets))
+      : (i: number) => Math.min(buckets - 1, Math.floor((i / n) * buckets));
   const out: { timeMs: number; volts: number }[] = [];
-  for (let b = 0; b < buckets; b++) {
-    const from = Math.floor(b * width);
-    const to = Math.min(n, Math.floor((b + 1) * width));
-    if (to <= from) continue;
-    let lo = from;
-    let hi = from;
-    for (let i = from; i < to; i++) {
-      if (volts[i]! < volts[lo]!) lo = i;
-      if (volts[i]! > volts[hi]!) hi = i;
-    }
+  const flush = (lo: number, hi: number) => {
     // Emit in time order so the polyline never doubles back on itself.
     const [a, c] = lo <= hi ? [lo, hi] : [hi, lo];
     out.push({ timeMs: timesMs[a]!, volts: volts[a]! });
     if (c !== a) out.push({ timeMs: timesMs[c]!, volts: volts[c]! });
+  };
+  let bucket = bucketOf(0);
+  let lo = 0;
+  let hi = 0;
+  for (let i = 1; i < n; i++) {
+    const b = bucketOf(i);
+    if (b !== bucket) {
+      flush(lo, hi);
+      bucket = b;
+      lo = i;
+      hi = i;
+      continue;
+    }
+    if (volts[i]! < volts[lo]!) lo = i;
+    if (volts[i]! > volts[hi]!) hi = i;
   }
+  flush(lo, hi);
   return out;
 }
 
@@ -221,9 +246,11 @@ export interface OscSample {
   timeMs: number;
   /** Digital level. Always present so every existing reader keeps working. */
   state: boolean;
-  /** Volts, on analog samples only. `state` carries the same value thresholded
-   *  at half the channel's amplitude, so a digital-only reader (the trigger's
-   *  edge detector, the old draw path) still sees something sane. */
+  /** Volts, on the samples of an analog channel and on those of a pin while an
+   *  analog output of its chip (a DAC) drives it, which holds them until the
+   *  next sample. `state` carries the same value thresholded at half the
+   *  channel's amplitude, so a digital-only reader (the trigger's edge
+   *  detector, the old draw path) still sees something sane. */
   volts?: number;
   /**
    * On the first sample of a digital channel only: the scope does not know
@@ -233,6 +260,15 @@ export interface OscSample {
    * cleared while its board ran and this sample is the level the pin had then.
    */
   unknownBefore?: true;
+  /**
+   * From this sample on, until the next one, the pin carries a PWM wave of
+   * this duty (0..1, exclusive) and frequency, rising at `timeMs`: a pin a
+   * peripheral drives (the ESP32's LEDC) reports its duty and frequency, not
+   * its edges, and the row draws the pulses from them
+   * (velxio/velxio-prod#302). `state` is true, the level the wave starts at.
+   * freqHz is 0 when the engine did not say: the row draws the band.
+   */
+  pwm?: { duty: number; freqHz: number };
 }
 
 /** Where a digital channel starts when its board is already running: the
@@ -240,11 +276,13 @@ export interface OscSample {
 export interface OscSeed {
   timeMs: number;
   state: boolean;
+  /** Of a pin that an analog output of its chip drives. */
+  volts?: number;
 }
 
 /** A channel's first sample when it starts from a seed. */
 function seedSamples(seed: OscSeed | null | undefined): OscSample[] {
-  return seed ? [{ timeMs: seed.timeMs, state: seed.state, unknownBefore: true }] : [];
+  return seed ? [{ ...seed, unknownBefore: true }] : [];
 }
 
 export type TriggerMode = 'auto' | 'normal' | 'single';
@@ -262,6 +300,8 @@ interface OscilloscopeState {
   channels: OscChannel[];
   /** Circular sample buffers keyed by channel id */
   samples: Record<string, OscSample[]>;
+  /** Boards that began a new run while the capture was paused (boardStarted). */
+  startedOver: readonly string[];
 
   // ── Trigger ───────────────────────────────────────────────────────────────
   triggerMode: TriggerMode;
@@ -332,6 +372,15 @@ interface OscilloscopeState {
    */
   resetChannels: () => void;
   removeChannel: (id: string) => void;
+  /**
+   * A board begins a run, and its clock counts from zero again. What its
+   * channels hold of the run before is later than that clock, and the screen
+   * drew it as if it were happening now until the new run had lasted as long:
+   * it goes, and a trigger it held with it. The levels the circuit put on the
+   * pads as the program was loaded (at zero) stay. A paused capture keeps its
+   * picture until it goes on.
+   */
+  boardStarted: (boardId: string) => void;
   /** Push one sample; drops the oldest if the buffer is full */
   pushSample: (channelId: string, timeMs: number, state: boolean) => void;
   /**
@@ -349,6 +398,13 @@ interface OscilloscopeState {
    * it keeps, of every run, only the samples up to the edge that fired it.
    */
   pushSampleRuns: (runs: readonly OscRun[]) => void;
+  /**
+   * The PWM a peripheral puts on a board pin, as its engine reports it (duty
+   * 0..1 and frequency, no edges), for every digital channel on that pin:
+   * a level at 0 and at 1, a sample carrying the wave in between
+   * (OscSample.pwm). The same PWM reported again adds nothing.
+   */
+  pushPinPwm: (boardId: string, pin: number, duty: number, freqHz: number, timeMs: number) => void;
   /**
    * Append a whole transient capture to an analog channel in ONE update.
    *
@@ -433,6 +489,47 @@ function resolveTriggerChannelId(
 }
 
 /**
+ * Where the trigger fires in the analog capture already on screen: the time
+ * of the first crossing of its level, on its edge, in the source channel's
+ * stored samples, or null. A board-less capture arrives once per solve, so a
+ * trigger set or changed after it arrived was left ARMED until the circuit
+ * was solved again (velxio/velxio-prod#303). The level defaults to the
+ * capture's midpoint, as in pushAnalogBlock.
+ */
+function storedAnalogTrigger(s: {
+  triggerMode: TriggerMode;
+  triggerChannelId: string | null;
+  triggerEdge: TriggerEdge;
+  triggerLevelV: number | null;
+  channels: OscChannel[];
+  samples: Record<string, OscSample[]>;
+}): number | null {
+  if (s.triggerMode === 'auto') return null;
+  const source = resolveTriggerChannelId(s.triggerChannelId, s.channels);
+  const ch = s.channels.find((c) => c.id === source);
+  if (!ch || ch.kind !== 'analog') return null;
+  const buf = s.samples[ch.id];
+  if (!buf || buf.length < 2) return null;
+  const shift = ch.coupling === 'ac' ? (ch.meanV ?? 0) : 0;
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of buf) {
+    if (p.volts === undefined) continue;
+    if (p.volts < lo) lo = p.volts;
+    if (p.volts > hi) hi = p.volts;
+  }
+  if (!(hi >= lo)) return null;
+  const level = s.triggerLevelV ?? (lo + hi) / 2 - shift;
+  for (let i = 1; i < buf.length; i++) {
+    const a = buf[i - 1]!.volts;
+    const b = buf[i]!.volts;
+    if (a === undefined || b === undefined) continue;
+    if (matchesLevelCrossing(a - shift, b - shift, level, s.triggerEdge)) return buf[i]!.timeMs;
+  }
+  return null;
+}
+
+/**
  * The right edge of the window while the scope free-runs (Auto, and Normal or
  * Single before their first trigger), in ms.
  *
@@ -443,20 +540,48 @@ function resolveTriggerChannelId(
  * latest sample, which a frame synthesized ahead of the clock can be; and with
  * no clock (no board running, or an engine that keeps none) it is that sample,
  * as before. Analog captures are in the solver's own time and never move it
- * past their end.
+ * past their end. `lags` puts the boards on one line (boardLags).
  */
 export function freeRunWindowEndMs(
   channels: readonly OscChannel[],
   samples: Readonly<Record<string, readonly OscSample[]>>,
   clockMs: number | null,
   windowMs: number,
+  lags: BoardTimes = {},
 ): number {
   let end = clockMs !== null && Number.isFinite(clockMs) ? clockMs : 0;
   for (const ch of channels) {
     const buf = samples[ch.id];
-    if (buf && buf.length > 0) end = Math.max(end, buf[buf.length - 1]!.timeMs);
+    if (buf && buf.length > 0)
+      end = Math.max(end, buf[buf.length - 1]!.timeMs + channelLagMs(ch, lags));
   }
   return Math.max(end, windowMs);
+}
+
+/** A time for each board, by its id, in ms. */
+export type BoardTimes = Readonly<Record<string, number>>;
+
+/**
+ * How far the clock of each board is behind the scope's time line, which is
+ * the clock furthest ahead.
+ *
+ * Every board counts its own time from its own start, and no two start at one
+ * moment: an ESP32 beside an Uno boots half a second after it. On one line
+ * the row of the board behind stood still, its last edge half a second to the
+ * left of a screen of ten milliseconds. Drawn with its lag added, what every
+ * row shows at the right edge is that board's now. A board that `clocks` no
+ * longer has (it stopped) keeps the lag it had `before`.
+ */
+export function boardLags(clocks: BoardTimes, before: BoardTimes = {}): BoardTimes {
+  const lead = Math.max(...Object.values(clocks));
+  const lags: Record<string, number> = { ...before };
+  for (const [id, t] of Object.entries(clocks)) lags[id] = lead - t;
+  return lags;
+}
+
+/** Where `channel`'s own clock is behind the scope's time line (boardLags). */
+export function channelLagMs(channel: OscChannel | undefined, lags: BoardTimes): number {
+  return channel?.kind === 'digital' ? (lags[channel.boardId] ?? 0) : 0;
 }
 
 /** The label an analog channel takes from its net: the net's name, and GND
@@ -541,12 +666,37 @@ function refitHeld(channel: OscAnalogChannel, held: readonly OscSample[] | undef
   return r ? fitAnalogScale(r.lo, r.hi) : null;
 }
 
+/** `samples` in place of what those channels held; a trigger one of them held is gone with it. */
+function replaced(
+  s: OscilloscopeState,
+  samples: Record<string, OscSample[]>,
+): Partial<OscilloscopeState> {
+  const source = resolveTriggerChannelId(s.triggerChannelId, s.channels);
+  return {
+    samples: { ...s.samples, ...samples },
+    ...(source !== null && source in samples
+      ? { triggeredAtMs: null, triggerStatus: s.triggerMode === 'auto' ? 'idle' : 'armed' }
+      : {}),
+  };
+}
+
+/** A paused capture goes on: the boards that began a run meanwhile start with an empty trace. */
+function caughtUp(s: OscilloscopeState): Partial<OscilloscopeState> {
+  if (s.startedOver.length === 0) return {};
+  const samples: Record<string, OscSample[]> = {};
+  for (const c of s.channels) {
+    if (c.kind === 'digital' && s.startedOver.includes(c.boardId)) samples[c.id] = [];
+  }
+  return { ...replaced(s, samples), startedOver: [] };
+}
+
 export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
   open: false,
   running: true,
   timeDivMs: 1,
   channels: [],
   samples: {},
+  startedOver: [],
 
   triggerMode: 'auto',
   triggerChannelId: null,
@@ -559,7 +709,7 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
   toggleOscilloscope: () => set((s) => ({ open: !s.open })),
   openOscilloscope: () => set({ open: true }),
 
-  setCapturing: (running) => set({ running }),
+  setCapturing: (running) => set((s) => ({ ...(running ? caughtUp(s) : {}), running })),
 
   setTimeDivMs: (ms) => set({ timeDivMs: ms }),
 
@@ -663,10 +813,26 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
     set((s) => ({
       channels: [],
       samples: {},
+      startedOver: [],
       triggerChannelId: null,
       triggeredAtMs: null,
       triggerStatus: s.triggerMode === 'auto' ? 'idle' : 'armed',
     })),
+
+  boardStarted: (boardId) => {
+    const s = get();
+    const samples: Record<string, OscSample[]> = {};
+    for (const c of s.channels) {
+      const held = c.kind === 'digital' && c.boardId === boardId ? s.samples[c.id] : undefined;
+      if (!held) continue;
+      let from = held.length;
+      while (from > 0 && held[from - 1]!.timeMs <= 0) from--;
+      if (from > 0) samples[c.id] = held.slice(from);
+    }
+    if (Object.keys(samples).length === 0) return;
+    if (s.running) set(replaced(s, samples));
+    else if (!s.startedOver.includes(boardId)) set({ startedOver: [...s.startedOver, boardId] });
+  },
 
   removeChannel: (id) => {
     set((s) => {
@@ -788,6 +954,28 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
       ...(running !== s.running ? { running } : {}),
       ...(triggerStatus !== s.triggerStatus ? { triggerStatus } : {}),
     });
+  },
+
+  pushPinPwm: (boardId, pin, duty, freqHz, timeMs) => {
+    const s = get();
+    if (!s.running) return;
+    const d = Math.min(1, Math.max(0, duty));
+    const sample: OscSample =
+      d > 0 && d < 1
+        ? { timeMs, state: true, pwm: { duty: d, freqHz: freqHz > 0 ? freqHz : 0 } }
+        : { timeMs, state: d >= 1 };
+    const runs: OscRun[] = [];
+    for (const ch of s.channels) {
+      if (ch.kind !== 'digital' || ch.boardId !== boardId || ch.pin !== pin) continue;
+      const last = s.samples[ch.id]?.at(-1);
+      const same =
+        last !== undefined &&
+        last.state === sample.state &&
+        last.pwm?.duty === sample.pwm?.duty &&
+        last.pwm?.freqHz === sample.pwm?.freqHz;
+      if (!same) runs.push({ channelId: ch.id, samples: [sample] });
+    }
+    if (runs.length > 0) get().pushSampleRuns(runs);
   },
 
   pushAnalogBlock: (channelId, timesMs, volts) => {
@@ -934,6 +1122,7 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
     });
     set({
       samples: fresh,
+      startedOver: [],
       triggeredAtMs: null,
       // Clearing samples re-arms whatever mode we're in.
       triggerStatus: get().triggerMode === 'auto' ? 'idle' : 'armed',
@@ -942,6 +1131,7 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
 
   setTriggerMode: (mode) => {
     set((s) => ({
+      ...(mode === 'auto' ? {} : caughtUp(s)),
       triggerMode: mode,
       // Switching modes is implicitly a re-arm — drop any latched trigger
       // and set the status appropriate to the new mode.
@@ -952,6 +1142,7 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
       // they want.
       running: mode === 'auto' ? s.running : true,
     }));
+    retriggerOnStoredCapture();
   },
 
   setTriggerChannel: (channelId) => {
@@ -960,6 +1151,7 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
       triggeredAtMs: null,
       triggerStatus: get().triggerMode === 'auto' ? 'idle' : 'armed',
     });
+    retriggerOnStoredCapture();
   },
 
   setTriggerEdge: (edge) => {
@@ -968,9 +1160,18 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
       triggeredAtMs: null,
       triggerStatus: get().triggerMode === 'auto' ? 'idle' : 'armed',
     });
+    retriggerOnStoredCapture();
   },
 
-  setTriggerLevelV: (volts) => set({ triggerLevelV: volts }),
+  setTriggerLevelV: (volts) => {
+    set({ triggerLevelV: volts });
+    // A new level is a new trigger on the capture on screen; on a board's
+    // live channel it applies from the next edge, as before.
+    if (storedAnalogTriggerSource(get())) {
+      set({ triggeredAtMs: null, triggerStatus: get().triggerMode === 'auto' ? 'idle' : 'armed' });
+      retriggerOnStoredCapture();
+    }
+  },
 
   setTriggerPosition: (pos) => {
     set({ triggerPosition: Math.max(0, Math.min(1, pos)) });
@@ -978,9 +1179,36 @@ export const useOscilloscopeStore = create<OscilloscopeState>((set, get) => ({
 
   rearmTrigger: () => {
     set((s) => ({
+      ...caughtUp(s),
       triggeredAtMs: null,
       triggerStatus: s.triggerMode === 'auto' ? 'idle' : 'armed',
       running: true,
     }));
   },
 }));
+
+/** Whether the trigger's source is an analog channel holding a capture. */
+function storedAnalogTriggerSource(s: ReturnType<typeof useOscilloscopeStore.getState>): boolean {
+  if (s.triggerMode === 'auto') return false;
+  const source = resolveTriggerChannelId(s.triggerChannelId, s.channels);
+  const ch = s.channels.find((c) => c.id === source);
+  return ch?.kind === 'analog' && (s.samples[ch.id]?.length ?? 0) > 1;
+}
+
+/**
+ * After the trigger is re-armed (mode, source, edge or level), fire it on the
+ * analog capture already on screen if it crosses there, as a capture arriving
+ * now would (velxio/velxio-prod#303). A board's live channel waits for its
+ * next edge, as before.
+ */
+function retriggerOnStoredCapture(): void {
+  const s = useOscilloscopeStore.getState();
+  const at = storedAnalogTrigger(s);
+  if (at === null) return;
+  const single = s.triggerMode === 'single';
+  useOscilloscopeStore.setState({
+    triggeredAtMs: at,
+    triggerStatus: single ? 'captured' : 'triggered',
+    ...(single ? { running: false } : {}),
+  });
+}

@@ -1,22 +1,23 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { CircleAlert, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { registerEditorCommand } from '../../lib/editorCommands';
 import { publishCompileOutput } from '../../lib/intellisenseRegistry';
 import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import { useSimulatorStore, piRerunScript, keepWireShapes } from '../../store/useSimulatorStore';
-import { decideEngine } from '../../lib/instantEngine';
+import { cancelDeferredStart, decideEngine } from '../../lib/instantEngine';
 import { blockedByBoardGate } from '../../lib/proBoardGate';
 import { boardFlashSupport, requestFlashDialog } from '../../lib/flashRequest';
 import { onWebFlashImplChange } from '../../lib/proWebFlash';
 import { useElectricalStore } from '../../store/useElectricalStore';
 import { useOscilloscopeStore } from '../../store/useOscilloscopeStore';
 import { type VerificationResult } from '../../simulation/verify/circuitVerifier';
-import { verifyCircuitFromStore } from '../../simulation/verify/verifyFromStore';
+import { prewarmCircuitCheckWhenNeeded, verifyCircuitFromStore } from '../../simulation/verify/verifyFromStore';
 import { CircuitVerificationModal } from '../simulator/CircuitVerificationModal';
 import type { BoardKind, LanguageMode } from '../../types/board';
 import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
 import { compileCode } from '../../services/compilation';
-import { compileOptionsForBoard } from '../../utils/boardCompile';
+import { compileOptionsForBoard, isCompiledProgramStale } from '../../utils/boardCompile';
 import {
   compileRom,
   isChipProgramFile,
@@ -36,13 +37,15 @@ import {
 import { LibraryManagerModal } from '../simulator/LibraryManagerModal';
 import { InstallLibrariesModal } from '../simulator/InstallLibrariesModal';
 import { mergeSuggestedLibraries } from '../../utils/libraryManifest';
-import { parseCompileResult, isNoiseBuildLine, CIRCUIT_CHECK_TARGET_ID } from '../../utils/compilationLogger';
+import { parseCompileResult, isNoiseBuildLine, CIRCUIT_CHECK_TARGET } from '../../utils/compilationLogger';
 import type { CompilationLog, CompileTarget } from '../../utils/compilationLogger';
 import { exportToWokwiZip, retargetBoardWires } from '../../utils/wokwiZip';
 import { wifiSsidNoteFor } from '../../utils/firmwareWifiNote';
+import { bluetoothNote } from '../../utils/bluetoothNote';
 import { importProjectFile, PROJECT_FILE_ACCEPT } from '../../utils/importProject';
-import { showMessageDialog } from '../../store/useMessageDialogStore';
-import { readFirmwareFile } from '../../utils/firmwareLoader';
+import { showConfirmDialog, showMessageDialog } from '../../store/useMessageDialogStore';
+import { groupHoldsWork } from '../../utils/boardlessSketch';
+import { readFirmwareFile, refusalText } from '../../utils/firmwareLoader';
 import {
   trackCompileCode,
   trackRunSimulation,
@@ -55,6 +58,13 @@ import { ThemeToggle } from '../layout/ThemeToggle';
 import { getResolvedTheme } from '../../lib/theme';
 import { isSeatWire } from '../../utils/breadboardNets';
 
+/** The languages of the toolbar's menu, as it names them. */
+const LANGUAGE_NAMES: Record<LanguageMode, string> = {
+  arduino: 'Arduino C++',
+  micropython: 'MicroPython',
+  espidf: 'ESP-IDF',
+};
+
 /**
  * Output-console group for circuit pre-flight + runtime faults. Routing these
  * into the compile console (instead of an inline toolbar toast that overlapped
@@ -62,11 +72,6 @@ import { isSeatWire } from '../../utils/breadboardNets';
  * Proteus-style. id is matched when clearing so the findings survive an
  * auto-compile triggered by the same Run.
  */
-const CIRCUIT_CHECK_TARGET: CompileTarget = {
-  id: CIRCUIT_CHECK_TARGET_ID,
-  label: 'Circuit check',
-  kind: 'board',
-};
 
 /**
  * Clear the output drives of every custom chip on the canvas and re-solve, so
@@ -271,6 +276,10 @@ export const EditorToolbar = ({
   // Drives the Run-button spinner so the user gets feedback during the
   // (sometimes multi-second, cold-worker) solve instead of a dead button.
   const [verifying, setVerifying] = useState(false);
+  // The first Run check starts the solver it runs on, seconds of WASM to
+  // fetch and compile: start it while the user is still editing
+  // (velxio/velxio-prod#283).
+  useEffect(() => prewarmCircuitCheckWhenNeeded(), []);
   // Synchronous re-entrancy guard: a click while a run/verify is already in
   // flight is ignored, so rapid clicks can't stack multiple verifications.
   const runInFlightRef = useRef(false);
@@ -382,6 +391,15 @@ export const EditorToolbar = ({
     [setCompileLogs],
   );
 
+  /** Beside the end of a build: its program uses Bluetooth, which the simulator does not have. */
+  const noteBluetooth = useCallback(
+    (kind: BoardKind | undefined, program: Array<{ name: string; content: string }>, target?: CompileTarget) => {
+      const message = kind && bluetoothNote(kind, program);
+      if (message) addLog({ timestamp: new Date(), type: 'warning', message, target });
+    },
+    [addLog],
+  );
+
   /**
    * Make every custom-chip on the canvas runnable: compile its C source to
    * WASM (when it has none yet) and, for programmable CPU chips, assemble or
@@ -414,8 +432,10 @@ export const EditorToolbar = ({
         // Stamp every line for this chip with its target so the console groups
         // it under its own section (alongside the boards).
         const chipTarget: CompileTarget = { id: chip.id, label: chipLabel, kind: 'chip' };
-        const clog = (type: CompilationLog['type'], message: string) =>
-          addLog({ timestamp: new Date(), type, message, target: chipTarget });
+        // `location`: where a compiler line points in the chip's files, so
+        // the editor marks the line (chipFiles.ts chipCompilerLines).
+        const clog = (type: CompilationLog['type'], message: string, location?: CompilationLog['location']) =>
+          addLog({ timestamp: new Date(), type, message, target: chipTarget, ...(location ? { location } : {}) });
 
         // 1. C -> WASM. ensureChipWasm recompiles when the wasm is missing
         //    OR the source hash changed since the last build (chip.c edits
@@ -557,6 +577,7 @@ export const EditorToolbar = ({
         const pyFiles = groupFiles.map((f) => ({ name: f.name, content: f.content }));
         await loadMicroPythonProgram(activeBoardId, pyFiles);
         blog('success', 'MicroPython firmware loaded successfully');
+        noteBluetooth(kind, pyFiles, boardTarget);
         setMessage({ type: 'success', text: 'MicroPython ready' });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Failed to load MicroPython';
@@ -608,15 +629,16 @@ export const EditorToolbar = ({
       const groupFiles = activeBoard?.activeFileGroupId
         ? useEditorStore.getState().getGroupFiles(activeBoard.activeFileGroupId)
         : files;
-      const sketchFiles = (groupFiles.length > 0 ? groupFiles : files)
+      const sourceFiles = (groupFiles.length > 0 ? groupFiles : files)
         // Keep chip-program files (a chip's programFile, or .s/.asm/.hex/.bin)
         // out of the arduino-cli build — they're compiled to ROM above, not
         // Arduino sources, and avr-gcc chokes on e.g. SDCC's __at().
-        .filter((f) => !chipProgramFiles.has(f.name) && !isChipProgramFile(f.name))
-        .map((f) => ({
-          name: f.name,
-          content: f.content,
-        }));
+        .filter((f) => !chipProgramFiles.has(f.name) && !isChipProgramFile(f.name));
+      const sourceGroup = activeBoard?.activeFileGroupId ?? useEditorStore.getState().activeGroupId;
+      const sketchFiles = sourceFiles.map((f) => ({
+        name: f.name,
+        content: f.content,
+      }));
 
       // Progress card over the canvas: from here on the user can see the
       // build advance (and, when the server is busy, that it is queued rather
@@ -671,8 +693,12 @@ export const EditorToolbar = ({
       // colour + the auto-switch-to-errors filter. streamedLive tells it not
       // to reprint the stdout the stream (final 'done' flush included)
       // already showed.
-      const resultLogs = parseCompileResult(result, boardLabel, boardTarget, lastStreamedLen > 0);
+      const resultLogs = parseCompileResult(result, boardLabel, boardTarget, lastStreamedLen > 0, {
+        groupId: sourceGroup,
+        files: sourceFiles,
+      });
       setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
+      noteBluetooth(kind, sourceFiles, boardTarget);
 
       // Intellisense seam: hand the raw compiler text to the overlay so it
       // can paint file:line markers in the editor. Empty string clears the
@@ -684,25 +710,40 @@ export const EditorToolbar = ({
       if (result.success) {
         const program = result.hex_content ?? result.binary_content ?? null;
         if (program && activeBoardId) {
-          compileBoardProgram(activeBoardId, program, { wifiRewritten: result.wifi_rewritten });
-          if (result.has_wifi !== undefined) {
-            updateBoard(activeBoardId, { hasWifi: result.has_wifi });
-          }
           // P2.4 auto-migration: a green build reports the libraries it
           // really used; fold single-candidate ones into this board's
           // declared manifest so the NEXT compile runs scoped instead of
           // scan-all (the mode where unrelated libraries could leak in).
-          const mergedLibs = mergeSuggestedLibraries(
-            activeBoard?.libraries,
-            result.manifest_suggested_libraries,
-          );
+          const liveBoard = useSimulatorStore.getState().boards.find((board) => board.id === activeBoardId);
+          const mergedLibs = liveBoard && liveBoard.libraries === activeBoard?.libraries
+            ? mergeSuggestedLibraries(activeBoard?.libraries, result.manifest_suggested_libraries)
+            : null;
+          compileBoardProgram(activeBoardId, program, {
+            wifiRewritten: result.wifi_rewritten,
+            buildSettings: activeBoard && {
+              boardOptions: activeBoard.boardOptions,
+              libraries: mergedLibs ?? activeBoard.libraries,
+              spiffsFiles: activeBoard.spiffsFiles,
+            },
+            // The sources as they were sent: code typed while the build ran
+            // is not in it, so the build is stale against it.
+            sourceFiles: activeBoard?.activeFileGroupId ? groupFiles : undefined,
+          });
+          if (result.has_wifi !== undefined) {
+            updateBoard(activeBoardId, { hasWifi: result.has_wifi });
+          }
           if (mergedLibs) {
             updateBoard(activeBoardId, { libraries: mergedLibs });
             console.log('[manifest] auto-declared from build:', mergedLibs);
           }
         }
         setMessage({ type: 'success', text: 'Compiled successfully' });
-        markCompiled();
+        // Code typed while it built is not in this build: leave the flag up
+        // so the next Run builds again, as the Flash dialog does.
+        const built = activeBoardId
+          ? useSimulatorStore.getState().boards.find((b) => b.id === activeBoardId)
+          : undefined;
+        if (!built || !isCompiledProgramStale(built)) markCompiled();
         setMissingLibHint(false);
         if (progressBoardId) compileProgress.finish(progressBoardId, 'success');
       } else {
@@ -856,6 +897,10 @@ export const EditorToolbar = ({
         }
         setCompiling(false);
         // Force the chip parts to re-attach with their freshly compiled WASM.
+        useSimulatorStore.getState().restartParts();
+      } else if (useSimulatorStore.getState().burntComponents.size > 0) {
+        // A fresh Run re-arms the parts a fault destroyed, as Reset does on a
+        // board: a canvas with no board has no Reset (velxio/velxio-prod#257).
         useSimulatorStore.getState().restartParts();
       }
       setElectricalPaused(false);
@@ -1065,10 +1110,16 @@ export const EditorToolbar = ({
     }
     // Stop EVERY running board — Run-All can start several, and leaving any
     // running keeps chips ticking (their gate is boards.some(running)).
-    const runningBoards = useSimulatorStore.getState().boards.filter((b) => b.running);
+    const allBoards = useSimulatorStore.getState().boards;
+    const runningBoards = allBoards.filter((b) => b.running);
     if (runningBoards.length > 0) runningBoards.forEach((b) => stopBoard(b.id));
     else if (activeBoardId) stopBoard(activeBoardId);
     else stopSimulation();
+    // A Raspberry Pi whose start waits for the engine in the tab does not run
+    // yet, so it is in no list above: Stop gives that start up too, or the
+    // board would start by itself once the engine has loaded. (With no board
+    // running the button is off; the menu's Stop gets here all the same.)
+    allBoards.forEach((b) => cancelDeferredStart(b.id));
     // A chip wired to a board drives its LEDs via its own SPICE sources, which
     // stopBoard doesn't touch — clear them so those LEDs also go dark.
     clearAllChipDrives();
@@ -1180,6 +1231,7 @@ export const EditorToolbar = ({
           const pyFiles = groupFiles.map((f) => ({ name: f.name, content: f.content }));
           await loadMicroPythonProgram(board.id, pyFiles);
           blog('success', 'MicroPython firmware loaded successfully');
+          noteBluetooth(board.boardKind, pyFiles, boardTarget);
           ok++;
         } catch (err) {
           blog('error', err instanceof Error ? err.message : 'Failed to load MicroPython');
@@ -1212,9 +1264,8 @@ export const EditorToolbar = ({
 
       try {
         const groupFiles = useEditorStore.getState().getGroupFiles(board.activeFileGroupId);
-        const sketchFiles = groupFiles
-          .filter((f) => !chipProgramFiles.has(f.name) && !isChipProgramFile(f.name))
-          .map((f) => ({ name: f.name, content: f.content }));
+        const sourceFiles = groupFiles.filter((f) => !chipProgramFiles.has(f.name) && !isChipProgramFile(f.name));
+        const sketchFiles = sourceFiles.map((f) => ({ name: f.name, content: f.content }));
 
         // Stream live cmake + ninja output per-board (Compile-All flow).
         let lastStreamedLen = 0;
@@ -1249,13 +1300,21 @@ export const EditorToolbar = ({
           { boardOptions: board.boardOptions, spiffsFiles: board.spiffsFiles, boardKind: board.boardKind, exampleId: useProjectStore.getState().currentExampleId, libraries: board.libraries, language: board.languageMode === 'espidf' ? 'espidf' : undefined },
         );
 
-        const resultLogs = parseCompileResult(result, label, boardTarget, lastStreamedLen > 0);
+        const resultLogs = parseCompileResult(result, label, boardTarget, lastStreamedLen > 0, {
+          groupId: board.activeFileGroupId,
+          files: sourceFiles,
+        });
         setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
+        noteBluetooth(board.boardKind, sourceFiles, boardTarget);
 
         if (result.success) {
           const program = result.hex_content ?? result.binary_content ?? null;
           if (program) {
-            compileBoardProgram(board.id, program, { wifiRewritten: result.wifi_rewritten });
+            compileBoardProgram(board.id, program, {
+              wifiRewritten: result.wifi_rewritten,
+              buildSettings: board,
+              sourceFiles: groupFiles,
+            });
             if (result.has_wifi !== undefined) {
               updateBoard(board.id, { hasWifi: result.has_wifi });
             }
@@ -1288,7 +1347,10 @@ export const EditorToolbar = ({
       type: failed > 0 ? 'error' : 'success',
       message: `Done — ${doneParts.join('; ')}`,
     });
-    if (failed === 0) markCompiled();
+    // As in handleCompile: code typed while the boards built keeps the flag up.
+    if (failed === 0 && !useSimulatorStore.getState().boards.some(isCompiledProgramStale)) {
+      markCompiled();
+    }
     setCompileAllRunning(false);
     return { ok, failed };
   };
@@ -1346,24 +1408,45 @@ export const EditorToolbar = ({
     }
 
     // Start every board (compiledProgram may have changed during compile).
-    const refreshed = useSimulatorStore.getState().boards;
-    for (const board of refreshed) {
-      if (board.running) continue;
-      if (isQemuBoardKind(board.boardKind) || board.compiledProgram || board.languageMode === 'micropython') {
-        // MicroPython boards get their firmware + project (re)loaded before
-        // every start, exactly like single Run does: the pending-program slot
-        // is consumed by each boot, so a re-run that skipped compileAllBoards
-        // (nothing changed) would otherwise boot into a bare REPL. The load
-        // is a setter, so doing it again right after compile-all is harmless.
-        if (board.languageMode === 'micropython') {
-          const groupFiles = useEditorStore.getState().getGroupFiles(board.activeFileGroupId);
-          const pyFiles = groupFiles.map((f) => ({ name: f.name, content: f.content }));
-          await loadMicroPythonProgram(board.id, pyFiles);
-        }
-        trackRunSimulation(board.boardKind);
-        reportRun(board.boardKind);
-        startBoard(board.id);
+    const toStart = useSimulatorStore
+      .getState()
+      .boards.filter(
+        (board) =>
+          !board.running &&
+          (isQemuBoardKind(board.boardKind) ||
+            board.compiledProgram ||
+            board.languageMode === 'micropython'),
+      );
+    // MicroPython boards get their firmware + project (re)loaded before
+    // every start, exactly like single Run does: the pending-program slot
+    // is consumed by each boot, so a re-run that skipped compileAllBoards
+    // (nothing changed) would otherwise boot into a bare REPL. The load
+    // is a setter, so doing it again right after compile-all is harmless.
+    //
+    // All of them before the first board starts. The load is awaited, and
+    // with a board already running the canvas took that wait to bring the
+    // remote boards along: an ESP32 further down the list was started before
+    // its program was in, started once more by the loop below, and counted as
+    // a board the canvas had started (velxio/velxio-prod#735).
+    for (const board of toStart) {
+      if (board.languageMode !== 'micropython') continue;
+      const groupFiles = useEditorStore.getState().getGroupFiles(board.activeFileGroupId);
+      const pyFiles = groupFiles.map((f) => ({ name: f.name, content: f.content }));
+      try {
+        await loadMicroPythonProgram(board.id, pyFiles);
+      } catch (err) {
+        // As when a board fails to build: nothing starts.
+        setMessage({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to load MicroPython',
+        });
+        return;
       }
+    }
+    for (const board of toStart) {
+      trackRunSimulation(board.boardKind);
+      reportRun(board.boardKind);
+      startBoard(board.id);
     }
 
     // Run the chips: re-attach so they pick up the freshly compiled WASM/ROM.
@@ -1580,17 +1663,6 @@ export const EditorToolbar = ({
 
       const result = await readFirmwareFile(file, boardKind);
 
-      // Architecture mismatch warning for ELF files
-      if (result.elfInfo?.suggestedBoard && result.elfInfo.suggestedBoard !== boardKind) {
-        const detected = result.elfInfo.architectureName;
-        const current = activeBoard ? boardDisplayName(activeBoard) : boardKind;
-        addLog({
-          timestamp: new Date(),
-          type: 'info',
-          message: `Note: Detected ${detected} architecture, but current board is ${current}. Loading anyway.`,
-        });
-      }
-
       // A binary built elsewhere never passed through our compiler, so its
       // WiFi SSID was never rewritten for the emulator — and the emulated
       // radio only ever broadcasts EMULATED_WIFI_SSIDS. The firmware boots
@@ -1608,9 +1680,10 @@ export const EditorToolbar = ({
         setMessage({ type: 'success', text: `Firmware loaded: ${file.name}` });
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Failed to load firmware';
-      addLog({ timestamp: new Date(), type: 'error', message: errMsg });
-      setMessage({ type: 'error', text: errMsg });
+      console.warn('[firmware]', err);
+      const why = refusalText(err);
+      addLog({ timestamp: new Date(), type: 'error', message: why });
+      setMessage({ type: 'error', text: why });
     }
   };
 
@@ -1631,6 +1704,12 @@ export const EditorToolbar = ({
       const { loadFiles } = useEditorStore.getState();
       const { setComponents, setWires, setBoardType, setBoardPosition, stopSimulation } =
         useSimulatorStore.getState();
+      // Every board that runs, not only the selected one, and every start
+      // that still waits: the circuit under all of them is replaced.
+      for (const b of useSimulatorStore.getState().boards) {
+        if (b.running) stopBoard(b.id);
+        else cancelDeferredStart(b.id);
+      }
       stopSimulation();
       // The scope's channels belong to the circuit going away. A Wokwi diagram
       // names its parts r1, led1..., so a channel probed at r1:2 would follow
@@ -1762,9 +1841,15 @@ export const EditorToolbar = ({
     return () => offs.forEach((off) => off());
   }, []);
 
+  // A language the board has files waiting in says so in the menu (#664).
+  const languageLabel = (mode: LanguageMode): string =>
+    activeBoard?.otherLanguages?.[mode] && mode !== (activeBoard.languageMode ?? 'arduino')
+      ? t('editor.toolbar.languageChange.withFiles', { language: LANGUAGE_NAMES[mode] })
+      : LANGUAGE_NAMES[mode];
+
   return (
     <>
-      <div className="editor-toolbar-wrapper" style={{ position: 'relative' }}>
+      <div className="editor-toolbar-wrapper">
         <div className="editor-toolbar" ref={toolbarRef}>
           {/* Language selector — only when active board supports an
               alternative to Arduino C++ (MicroPython on Pico/ESP32 boards,
@@ -1778,8 +1863,29 @@ export const EditorToolbar = ({
               className="tb-lang-select"
               value={activeBoard.languageMode ?? 'arduino'}
               onChange={(e) => {
-                if (activeBoardId)
-                  setBoardLanguageMode(activeBoardId, e.target.value as LanguageMode);
+                if (!activeBoardId) return;
+                const to = e.target.value as LanguageMode;
+                // The files go out of sight: said first when they hold
+                // somebody's work, with where they are kept
+                // (velxio/velxio-prod#664).
+                if (!groupHoldsWork(activeBoard.activeFileGroupId)) {
+                  setBoardLanguageMode(activeBoardId, to);
+                  return;
+                }
+                const back = Boolean(activeBoard.otherLanguages?.[to]);
+                void showConfirmDialog(
+                  t(back ? 'editor.toolbar.languageChange.bodyBack' : 'editor.toolbar.languageChange.body', {
+                    from: LANGUAGE_NAMES[activeBoard.languageMode ?? 'arduino'],
+                    to: LANGUAGE_NAMES[to],
+                  }),
+                  {
+                    title: t('editor.toolbar.languageChange.title', { to: LANGUAGE_NAMES[to] }),
+                    confirmLabel: t('editor.toolbar.languageChange.confirm', { to: LANGUAGE_NAMES[to] }),
+                    cancelLabel: t('editor.canvas.removeConfirm.cancel'),
+                  },
+                ).then((ok) => {
+                  if (ok) setBoardLanguageMode(activeBoardId, to);
+                });
               }}
               title={t('editor.toolbar.languageMode')}
               style={{
@@ -1792,7 +1898,6 @@ export const EditorToolbar = ({
                 padding: '0 6px',
                 fontSize: 12,
                 cursor: 'pointer',
-                outline: 'none',
                 marginRight: 4,
               }}
             >
@@ -1801,13 +1906,13 @@ export const EditorToolbar = ({
                   cannot compile in this mode, and offering it just lands the
                   user on "No FQBN for board kind". */}
               {!!BOARD_KIND_FQBN[activeBoard.boardKind] && (
-                <option value="arduino">Arduino C++</option>
+                <option value="arduino">{languageLabel('arduino')}</option>
               )}
               {BOARD_SUPPORTS_MICROPYTHON.has(activeBoard.boardKind) && (
-                <option value="micropython">MicroPython</option>
+                <option value="micropython">{languageLabel('micropython')}</option>
               )}
               {BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind) && (
-                <option value="espidf">ESP-IDF</option>
+                <option value="espidf">{languageLabel('espidf')}</option>
               )}
             </select>
           )}
@@ -2143,7 +2248,7 @@ export const EditorToolbar = ({
             <input
               ref={firmwareInputRef}
               type="file"
-              accept=".hex,.bin,.elf,.ihex"
+              accept=".hex,.bin,.elf,.uf2,.ihex"
               style={{ display: 'none' }}
               onChange={handleFirmwareUpload}
             />
@@ -2211,12 +2316,20 @@ export const EditorToolbar = ({
             {rightSlot}
           </div>
         </div>
+        {message?.type === 'error' && message.text.length > 40 && !consoleOpen && (
+          <div className="toolbar-error-detail">
+            <CircleAlert size={15} aria-hidden />
+            <p role="alert">{message.text}</p>
+            <button
+              type="button"
+              aria-label={t('editor.toolbar.dismissError', 'Dismiss error')}
+              onClick={() => setMessage(null)}
+            >
+              <X size={14} aria-hidden />
+            </button>
+          </div>
+        )}
       </div>
-
-      {/* Error detail bar */}
-      {message?.type === 'error' && message.text.length > 40 && !consoleOpen && (
-        <div className="toolbar-error-detail">{message.text}</div>
-      )}
 
       {/* Missing library hint */}
       {missingLibHint && (

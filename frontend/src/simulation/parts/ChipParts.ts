@@ -2,72 +2,83 @@
  * ChipParts.ts — Simulation logic for complex IC chips
  *
  * Implements:
- *  - 74HC595 8-bit Serial-to-Parallel Shift Register
- *  - wokwi-7segment display (driven by 74HC595 outputs)
+ *  - 74HC595 8-bit Serial-to-Parallel Shift Register (a chip-backed part)
+ *  - wokwi-7segment display (direct drive, or any chip output on its pins),
+ *    common cathode (segment lit on HIGH, digit selected on LOW) or common
+ *    anode (segment lit on LOW, digit selected on HIGH)
  */
 
 import { PartSimulationRegistry } from './PartSimulationRegistry';
+import { registerChipBackedPart } from './CustomChipPart';
+import { CHIP_MODEL_WASM_B64 } from './chipModels/chipModelBytes.generated';
+import { useElectricalStore } from '../../store/useElectricalStore';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-/**
- * Given a 74HC595 component ID and a pin name (e.g. 'Q0'), find the DOM element
- * of whatever component is connected on the other side of that wire, plus the
- * pin name on that component.
- */
-function getConnectedToPin(
-  componentId: string,
-  pinName: string,
-): { element: HTMLElement; pinName: string } | null {
-  const { wires } = useSimulatorStore.getState();
-  for (const wire of wires) {
-    let otherCompId: string | null = null;
-    let otherPin: string | null = null;
-
-    if (wire.start.componentId === componentId && wire.start.pinName === pinName) {
-      otherCompId = wire.end.componentId;
-      otherPin = wire.end.pinName;
-    } else if (wire.end.componentId === componentId && wire.end.pinName === pinName) {
-      otherCompId = wire.start.componentId;
-      otherPin = wire.start.pinName;
-    }
-
-    if (otherCompId && otherPin) {
-      const el = document.getElementById(otherCompId);
-      if (el) return { element: el as HTMLElement, pinName: otherPin };
-    }
-  }
-  return null;
-}
+import { LED_RATED_MAX_A, reportLedBurnout, solvedLedBranch } from './ledBranch';
+import { branchKey } from '../spice/branchKey';
+import { HC_BUS_OUTPUT } from '../spice/outputStage';
+import {
+  SEGMENT_LIT_A,
+  sevenSegmentColonSource,
+  sevenSegmentSenseKey,
+  sevenSegmentWiredDigits,
+} from '../benchParts';
+import { digitalEnginePaints } from '../digital/enginePaints';
+import { isBusCapable } from '../buses/types';
+import type { PinResolver, PinState } from '../PinResolver';
+import { isSyntheticChipPin } from '../customChips/syntheticPins';
+import { SevenSegPersistence, type PersistenceClock } from './sevenSegPersistence';
+import {
+  crossesActiveDevice,
+  displayPinSwitch,
+  levelFeed,
+  padFeed,
+  resolverFeed,
+  switchFeed,
+  type DisplayPinChannels,
+  type PinFeed,
+} from './sevenSegPins';
 
 /**
  * Per-element multiplexing state for 7-segment displays.
  *
- * wokwi-7segment exposes either COM.1/COM.2 (for digits=1 — same physical
- * cathode, two pin positions) or DIG1..DIGn (for digits=2/3/4). Code that
- * lights more than one digit via multiplexing rapidly toggles the digit-
- * select pin while writing different segment patterns. We capture this:
+ * wokwi-7segment exposes either COM.1/COM.2 (for digits=1: the same common,
+ * two pin positions) or DIG1..DIGn (for digits=2/3/4). Code that lights more
+ * than one digit multiplexes: it selects one digit at a time through its
+ * common while the segment pins carry that digit's pattern.
  *
- *  - segments[] holds the live Arduino-driven segment pin states (A-G+DP).
- *  - digitEnabled[d] tracks whether the d-th digit-select pin is HIGH.
- *  - digitValues[d][seg] is the LATCHED state of that digit's segments —
- *    updated continuously while digitEnabled[d] is true, frozen otherwise.
+ *  - segments[] holds the live segment levels (A-G+DP): 1 where the level on
+ *    the pin lights the segment (segmentLit).
+ *  - digitEnabled[d] holds whether the d-th digit is selected (digitSelected).
+ *  - digitValues[d][seg] is what the display shows of that digit.
  *
  * The wokwi-7segment element renders `values` as a flat array of length
- * `digits*8` (indices d*8..d*8+7 are digit d's A..DP). We rebuild that
- * flat array from digitValues on every update.
+ * `digits*8` (indices d*8..d*8+7 are digit d's A..DP), rebuilt from
+ * digitValues on every write.
  *
- * Polarity convention: digit pin HIGH = digit enabled. Matches the
- * transistor-driver pattern most multiplex code uses (Arduino HIGH →
- * transistor on → COM line pulled low → common-cathode digit lit). For
- * direct common-cathode without a transistor (active-low COM), users
- * should add a transistor — that's the wiring this simulator models.
+ * Polarity: each segment is an LED from the anode side to the cathode side,
+ * lit while current flows from a segment pin to its digit's common. A common
+ * cathode's digit is selected while its common pin is LOW (the pin sinks the
+ * segments' current) and its segments light on HIGH; a common anode's digit
+ * is selected while its common pin is HIGH and its segments light on LOW. A
+ * pin nothing drives passes no current: it selects nothing and lights
+ * nothing, and that includes a board pad the guest released or never
+ * configured. A transistor between the board and a pin (an NPN pulling a
+ * cathode's common to ground, a PNP lifting an anode's to the supply) drives
+ * it while it conducts and leaves it open while it is off (sevenSegPins).
  *
- * Fallback: if NO digit-select pin is wired to an Arduino pin (pure
- * direct-drive single display, common cathode tied to GND), we default
- * all digits to enabled so segment writes propagate immediately. That
- * preserves the pre-multiplex-aware behaviour for the simplest case.
+ * What shows: on a board with a guest clock, each segment's share of the light
+ * over a window of guest time, as the eye integrates a multiplexed display
+ * (sevenSegPersistence). When that board stops, the windows end and the
+ * display shows what its pins hold from then on: Stop's reset leaves every pin
+ * undriven, and the display dark. Without a clock (or with one that stands
+ * still while the pins move) every edge applies at once: a selected digit
+ * takes the live segment levels and keeps the last ones it had when it is
+ * deselected, after a Stop too.
+ *
+ * Fallback: if NO digit-select pin is wired at all (every common left open),
+ * every digit is selected, so segment writes show at once. Otherwise a digit
+ * whose common is tied to a supply rail is always selected, and one whose
+ * common is not wired is dark.
  */
 const SEGMENT_INDEX: Record<string, number> = {
   A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, DP: 7,
@@ -81,6 +92,24 @@ interface SevenSegState {
   digitEnabled: boolean[];     // length = digits
   lastFlushMs: number;         // wall-clock of the last element.values write
   flushTimer: ReturnType<typeof setTimeout> | null; // trailing write when throttled
+  /**
+   * The light integrated over the current window of the board's guest clock,
+   * while the display is attached to a board that has one: what it shows is
+   * then decided per window, not per edge. Null with no clock; made for the
+   * digit count on first use, so a state rebuilt for a new count starts over.
+   */
+  persistence: SevenSegPersistence | null;
+  /**
+   * Who decides what the display shows. 'pins': the levels of its pins, the
+   * handlers below (a board's pins, a chip's outputs). With no board on the
+   * canvas it can be the circuit's solve, which holds the display as LED
+   * dies ('circuit'), or the digital gate engine, which paints the element
+   * itself ('engine'); the pin handlers then keep their record of the levels
+   * and write nothing, so the element has one writer at a time.
+   */
+  owner: 'pins' | 'circuit' | 'engine';
+  /** What the CLN pin says of the colon; null while no pin has said. */
+  colon: boolean | null;
 }
 
 const sevenSegState = new WeakMap<HTMLElement, SevenSegState>();
@@ -115,6 +144,11 @@ function get7SegState(element: HTMLElement): SevenSegState {
       digitEnabled: Array(digits).fill(false),
       lastFlushMs: 0,
       flushTimer: null,
+      // The window's sums are per digit: the board's clock stays bound to the
+      // element (sevenSegClocks), and a fresh window starts with this state.
+      persistence: null,
+      owner: 'pins',
+      colon: null,
     };
     sevenSegState.set(element, s);
   }
@@ -152,9 +186,209 @@ function flush7SegValues(element: HTMLElement) {
   }, SEVEN_SEG_FLUSH_GAP_MS - (now - s.lastFlushMs));
 }
 
+/** Whether the element already shows digitValues (the canvas can put a saved `values` back on it). */
+function shows7SegValues(element: HTMLElement, s: SevenSegState): boolean {
+  const shown = (element as unknown as { values?: unknown }).values;
+  if (!Array.isArray(shown) || shown.length !== s.digits * SEGMENT_NAMES.length) return false;
+  for (let d = 0; d < s.digits; d++) {
+    for (let i = 0; i < SEGMENT_NAMES.length; i++) {
+      if ((shown[d * SEGMENT_NAMES.length + i] ? 1 : 0) !== s.digitValues[d][i]) return false;
+    }
+  }
+  return true;
+}
+
+/** Show what the pins hold now: a selected digit lights its live segments, the others nothing. */
+function show7SegLive(element: HTMLElement, s: SevenSegState): void {
+  for (let d = 0; d < s.digits; d++) {
+    s.digitValues[d] = s.digitEnabled[d] ? [...s.segments] : [0, 0, 0, 0, 0, 0, 0, 0];
+  }
+  if (!shows7SegValues(element, s)) flush7SegValues(element);
+}
+
+/**
+ * Whether the display is common anode (its `common` property): the common
+ * pins go to the supply and a segment lights while its pin is LOW, which is
+ * what an active-low driver puts out (a 74LS47, a GPIO sinking the segment).
+ * Anything else is common cathode, the default and every project saved before
+ * the property: a segment lights while its pin is HIGH.
+ */
+function isCommonAnode(element: HTMLElement): boolean {
+  const common = String((element as unknown as { common?: unknown }).common ?? 'cathode');
+  return common.trim().toLowerCase() === 'anode';
+}
+
+/**
+ * Whether a segment pin at `level` lights its segment on this display. A
+ * level the resolver cannot call (FLOATING, CONFLICT) lights nothing in
+ * either mode, so a segment left unwired on a common anode stays dark.
+ */
+export function segmentLit(element: HTMLElement, level: boolean | string): boolean {
+  const high = level === true || level === 'HIGH';
+  const low = level === false || level === 'LOW';
+  return isCommonAnode(element) ? low : high;
+}
+
+/**
+ * Whether a digit-select pin (COM, DIGn) at `level` selects its digit: the
+ * level at the far end of the segments' LEDs from the one that lights a
+ * segment. A common cathode is selected while its pin is LOW (it sinks the
+ * current), a common anode while its pin is HIGH (it sources it). A level the
+ * resolver cannot call (FLOATING, CONFLICT) selects nothing: no current flows
+ * through a common nothing drives.
+ */
+export function digitSelected(element: HTMLElement, level: boolean | string): boolean {
+  const high = level === true || level === 'HIGH';
+  const low = level === false || level === 'LOW';
+  return isCommonAnode(element) ? high : low;
+}
+
+// ─── Persistence of vision on the board's guest clock ────────────────────────
+
+/** The guest clock of the board a display is attached to. */
+interface SevenSegBoardClock {
+  clock: PersistenceClock;
+  /**
+   * Whether the board runs. A stopped board's clock stands still, and what
+   * moves the display's pins then (a chip clocked by a button, on a canvas
+   * whose only simulator is a board nobody runs) moves on the wall clock:
+   * its edges apply at once, as with no clock.
+   */
+  running: () => boolean;
+}
+
+/**
+ * The board's clock, for a display attached to a board that has one, and the
+ * wall-clock poll that closes its windows when no edge comes (a static display
+ * has none). Per element rather than in the state: a state rebuilt for a new
+ * digit count is still on the same board.
+ */
+interface SevenSegClockBinding extends SevenSegBoardClock {
+  poll: ReturnType<typeof setInterval>;
+}
+const sevenSegClocks = new WeakMap<HTMLElement, SevenSegClockBinding>();
+
+/** Wall-clock period of that poll: well inside a window at real-time speed. */
+const SEVEN_SEG_POLL_MS = 20;
+
+/**
+ * Displays attached to a board's pins (attachEvents with a pin manager), and
+ * how many times. The canvas also echoes each board pin wired straight to the
+ * display by name (onPinStateChange); an attached display follows those same
+ * pins itself, on the board's clock, so the echo is not applied twice.
+ */
+const sevenSegPinAttaches = new WeakMap<HTMLElement, number>();
+
+/**
+ * The guest clock of the board a part's simulator stands for, or null: a
+ * simulator with no bus binding (the board-less stub, a test double) or a
+ * binding with no clock (a QEMU board, a Linux guest).
+ */
+function readSevenSegClock(simulator: unknown): SevenSegBoardClock | null {
+  try {
+    if (!isBusCapable(simulator)) return null;
+    const clock = simulator.getBusBinding()?.clock;
+    if (!clock) return null;
+    const sim = simulator as { isRunning?: () => boolean };
+    const isRunning = typeof sim.isRunning === 'function' ? sim.isRunning : null;
+    const running = () => {
+      if (!isRunning) return true;
+      try {
+        return !!isRunning.call(simulator);
+      } catch {
+        return false;
+      }
+    };
+    return { clock, running };
+  } catch {
+    return null; // a bridge that cannot bind yet: no clock
+  }
+}
+
+/** The display's integrator, made on first use for its digit count; null with no clock bound. */
+function persistenceOf(element: HTMLElement, s: SevenSegState): SevenSegPersistence | null {
+  const binding = sevenSegClocks.get(element);
+  if (!binding) return null;
+  if (!s.persistence) s.persistence = new SevenSegPersistence(s.digits, binding.clock);
+  return s.persistence;
+}
+
+/**
+ * Before an edge changes the levels (`poll` false), and at every poll: account
+ * the light the levels gave since the last time, and show the window that
+ * closes. Returns true when the display is timed (the edge then only changes
+ * the levels; the windows decide what shows), false when the edge applies at
+ * once (no clock, a clock with no rate or that stands still, or a board that
+ * is not running).
+ */
+function account7Seg(element: HTMLElement, s: SevenSegState, poll = false): boolean {
+  const p = persistenceOf(element, s);
+  if (!p) return false;
+  if (s.owner !== 'pins') {
+    // The circuit or the engine shows the display: nothing to integrate, and
+    // a fresh window when the pins have it back.
+    p.stop();
+    return true;
+  }
+  const running = sevenSegClocks.get(element)!.running();
+  if (!running) {
+    // The board stopped: the windows end, and from this instant the display
+    // shows what its pins hold. Stop's reset leaves them undriven: dark.
+    if (p.timing()) {
+      p.stop();
+      show7SegLive(element, s);
+    }
+    return false;
+  }
+  const step = poll
+    ? p.poll(s.segments, s.digitEnabled, s.digitValues)
+    : p.advance(s.segments, s.digitEnabled, s.digitValues);
+  if (step === 'closed' && !shows7SegValues(element, s)) flush7SegValues(element);
+  // Untimed (no rate, or a clock that stands still under moving pins): the
+  // last window stays shown, and each edge applies at once from here.
+  return step !== 'untimed';
+}
+
+/** The poll: the light up to the clock's present cycle, with no edge. */
+function poll7Seg(element: HTMLElement): void {
+  account7Seg(element, get7SegState(element), true);
+}
+
+/** Stop the poll of whatever clock the element is bound to, and unbind it. */
+function unbindSevenSegClock(element: HTMLElement): void {
+  const binding = sevenSegClocks.get(element);
+  if (!binding) return;
+  clearInterval(binding.poll);
+  sevenSegClocks.delete(element);
+  const s = sevenSegState.get(element);
+  if (s) s.persistence = null;
+}
+
+/**
+ * Put the display on the board's clock: windows from now on, the first one
+ * opening at the clock's present cycle. Returns the undo, which leaves alone a
+ * binding a later attach made.
+ */
+function bindSevenSegClock(element: HTMLElement, board: SevenSegBoardClock): () => void {
+  unbindSevenSegClock(element);
+  const binding: SevenSegClockBinding = {
+    ...board,
+    poll: setInterval(() => poll7Seg(element), SEVEN_SEG_POLL_MS),
+  };
+  sevenSegClocks.set(element, binding);
+  const s = get7SegState(element);
+  if (s.owner === 'pins') persistenceOf(element, s)?.restart();
+  return () => {
+    clearInterval(binding.poll);
+    if (sevenSegClocks.get(element) === binding) unbindSevenSegClock(element);
+  };
+}
+
 function handle7SegSegment(element: HTMLElement, segIdx: number, state: boolean) {
   const s = get7SegState(element);
+  const timed = account7Seg(element, s);
   s.segments[segIdx] = state ? 1 : 0;
+  if (s.owner !== 'pins' || timed) return;
   // Mirror into every currently-enabled digit's latched slot, so multiplex
   // sequences that change segments WHILE a digit is enabled keep working.
   let any = false;
@@ -164,332 +398,381 @@ function handle7SegSegment(element: HTMLElement, segIdx: number, state: boolean)
       any = true;
     }
   }
-  if (any) flush7SegValues(element);
+  // Written only when the element shows something else: a seed that changes
+  // nothing must not spend the throttle's turn the next edge needs.
+  if (any && !shows7SegValues(element, s)) flush7SegValues(element);
 }
 
-function handle7SegDigit(element: HTMLElement, digitIdx: number, state: boolean) {
+/** `selected`: what the select pin's level means for this display (digitSelected). */
+function handle7SegDigit(element: HTMLElement, digitIdx: number, selected: boolean) {
   const s = get7SegState(element);
   if (digitIdx < 0 || digitIdx >= s.digits) return;
+  const timed = account7Seg(element, s);
   const wasEnabled = s.digitEnabled[digitIdx];
-  s.digitEnabled[digitIdx] = state;
-  // On LOW->HIGH transition, latch the live segments into this digit's slot
-  // so the very first frame this digit is enabled reflects the current
-  // Arduino-driven pattern. Without this, multiplex code that sets segments
-  // BEFORE toggling the digit pin would miss the first refresh and render
-  // a stale value for one cycle.
-  if (!wasEnabled && state) {
+  s.digitEnabled[digitIdx] = selected;
+  if (s.owner !== 'pins' || timed) return;
+  // When the digit becomes selected, latch the live segments into its slot
+  // so the very first frame it is selected reflects the current pattern.
+  // Without this, multiplex code that sets segments BEFORE selecting the
+  // digit would miss the first refresh and render a stale value for a cycle.
+  if (!wasEnabled && selected) {
     s.digitValues[digitIdx] = [...s.segments];
     flush7SegValues(element);
   }
 }
 
-/** Legacy entry point — direct segment write with no multiplex awareness.
- *  Kept for the chained-via-74HC595 path which still uses the old API. */
-function set7SegPin(element: HTMLElement, pinName: string, state: boolean) {
-  const idx = SEGMENT_INDEX[pinName.toUpperCase()];
-  if (idx === undefined) return;
-  // Force the legacy single-digit assumption: enable digit 0 so the segment
-  // write actually surfaces. Multi-digit displays driven via 74HC595 would
-  // need their own dedicated wiring; that path doesn't exist in the wild.
-  const s = get7SegState(element);
-  s.digitEnabled[0] = true;
-  handle7SegSegment(element, idx, state);
-}
-
 // ─── 74HC595 simulation ───────────────────────────────────────────────────────
+//
+// The 74HC595 runs the gallery's sn74hc595 chip model (MIT, exact to the
+// datasheet: SRCLK edges and hardware-SPI bytes, the cascade output QH' moved
+// on the falling edge, OE high releasing Q0-Q7, SRCLR clearing the shift
+// register) on the custom chip host, so its outputs move nets like any chip
+// output: an LED behind a resistor, a 7-segment segment and the next chip's
+// DS all follow them. The element keeps its own pin names (DS, SHCP, STCP,
+// MR, Q7S), which saved projects use; the chip calls them SER, SRCLK, RCLK,
+// SRCLR and QH. What stood here poked the DOM of a wokwi-led or
+// wokwi-7segment wired straight to a Q pin and moved no net: no LED behind a
+// resistor, no cascade, and OE high left the outputs as they were.
 
-PartSimulationRegistry.register('74hc595', {
-  attachEvents: (element, simulator, getArduinoPinHelper, _componentId, getPinResolver) => {
-    const pinManager = (simulator as any).pinManager;
-    if (!pinManager) return () => {};
+const SN74HC595_OUTPUTS = ['Q0', 'Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7'];
 
-    // Internal state
-    let shiftReg = 0; // 8-bit shift register
-    let storageReg = 0; // 8-bit storage register (output)
-    let oeActive = false; // output enable (active low)
-    let mrActive = true; // master reset (active low — HIGH = not reset)
-
-    let prevShcp = false;
-    let prevStcp = false;
-
-    // Phase 5 migration: prefer PinResolver subscriptions so the 595's
-    // five control pins (DS / SHCP / STCP / MR / OE) work correctly
-    // even when driven through an active device (BJT, level shifter).
-    // The rising-edge detection on SHCP / STCP still works — resolver
-    // onChange only fires on real transitions, so `state === 'HIGH'`
-    // is the rising edge.  Output side stays untouched (still pushes
-    // visual state via the wokwi DOM elements + downstream parts).
-    const useResolver = typeof getPinResolver === 'function';
-
-    type PinSub = {
-      getInitialHigh(): boolean;
-      onHighLow(cb: (high: boolean) => void): () => void;
-    };
-
-    function pinSub(name: string): PinSub | null {
-      if (useResolver) {
-        const r = getPinResolver!(name);
-        if (!r) return null;
-        return {
-          getInitialHigh: () => r.getCurrentState() === 'HIGH',
-          onHighLow: (cb) => r.onChange((state) => cb(state === 'HIGH')),
-        };
-      }
-      const pin = getArduinoPinHelper(name);
-      if (pin === null) return null;
-      return {
-        getInitialHigh: () => false,
-        onHighLow: (cb) =>
-          pinManager.onPinChange(pin, (_: number, s: boolean) => cb(s)),
-      };
-    }
-
-    const subDS = pinSub('DS');
-    const subSHCP = pinSub('SHCP');
-    const subSTCP = pinSub('STCP');
-    const subMR = pinSub('MR');
-    const subOE = pinSub('OE');
-
-    const unsubscribers: (() => void)[] = [];
-
-    // Helper: propagate current storage reg outputs to connected components
-    const propagateOutputs = () => {
-      if (!oeActive) return; // outputs disabled (OE high = disabled)
-      const compId = element.id;
-
-      // Q0-Q7 maps to bits 0-7 of storageReg
-      const outputPins = ['Q0', 'Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7'];
-      for (let i = 0; i < 8; i++) {
-        const state = ((storageReg >> i) & 1) === 1;
-        const connected = getConnectedToPin(compId, outputPins[i]);
-        if (connected) {
-          // Update 7-segment or LED or any other component
-          const tagName = connected.element.tagName.toLowerCase();
-          if (tagName === 'wokwi-7segment') {
-            set7SegPin(connected.element, connected.pinName, state);
-          } else if (tagName === 'wokwi-led') {
-            (connected.element as any).value = state ? 1 : 0;
-          }
-          // Update 74HC595 chained via Q7S
-          if (tagName === 'velxio-74hc595' && outputPins[i] === 'Q7S') {
-            // Q7S is serial out — drives DS of next chip (handled via wire logic)
-          }
-        }
-      }
-
-      // Update this element's visual (Q0-Q7 output dots)
-      const el = element as any;
-      el.values = outputPins.map((_, i) => (storageReg >> i) & 1);
-
-      // Also propagate Q7S (serial output = bit 7 of shift register, not storage)
-      const q7sConn = getConnectedToPin(element.id, 'Q7S');
-      if (q7sConn) {
-        // Q7S is used to chain to the DS pin of next 74HC595 — this is handled
-        // by the DS monitoring of the downstream chip
-      }
-    };
-
-    // OE (active low — LOW enables outputs)
-    if (subOE) {
-      oeActive = !subOE.getInitialHigh(); // OE high at start = disabled
-      unsubscribers.push(
-        subOE.onHighLow((high) => {
-          oeActive = !high; // OE low = active
-          propagateOutputs();
-        }),
-      );
-    } else {
-      oeActive = true; // assume OE tied to GND (always enabled)
-    }
-
-    // MR (active low — LOW resets shift register)
-    if (subMR) {
-      mrActive = subMR.getInitialHigh();
-      unsubscribers.push(
-        subMR.onHighLow((high) => {
-          mrActive = high;
-          if (!mrActive) shiftReg = 0;
-        }),
-      );
-    } else {
-      mrActive = true; // assume MR tied high
-    }
-
-    // DS — latched on SHCP rising edge; just track current value
-    let dsState = false;
-    if (subDS) {
-      dsState = subDS.getInitialHigh();
-      unsubscribers.push(subDS.onHighLow((high) => (dsState = high)));
-    }
-
-    // SHCP — rising edge shifts DS into shift register
-    if (subSHCP) {
-      prevShcp = subSHCP.getInitialHigh();
-      unsubscribers.push(
-        subSHCP.onHighLow((high) => {
-          if (high && !prevShcp && mrActive) {
-            shiftReg = ((shiftReg << 1) | (dsState ? 1 : 0)) & 0xff;
-          }
-          prevShcp = high;
-        }),
-      );
-    }
-
-    // STCP — rising edge latches shift register to storage register
-    if (subSTCP) {
-      prevStcp = subSTCP.getInitialHigh();
-      unsubscribers.push(
-        subSTCP.onHighLow((high) => {
-          if (high && !prevStcp) {
-            storageReg = shiftReg;
-            propagateOutputs();
-          }
-          prevStcp = high;
-        }),
-      );
-    }
-
-    // Initial state propagation
-    propagateOutputs();
-
-    return () => unsubscribers.forEach((u) => u());
+registerChipBackedPart('74hc595', {
+  wasmBase64: CHIP_MODEL_WASM_B64.sn74hc595,
+  // sn74hc595.chip.json
+  pins: ['SER', 'SRCLK', 'RCLK', 'SRCLR', 'OE', 'QH', ...SN74HC595_OUTPUTS, 'GND', 'VCC'],
+  pinRename: { SER: 'DS', SRCLK: 'SHCP', RCLK: 'STCP', SRCLR: 'MR', QH: 'Q7S' },
+  outputs: [...SN74HC595_OUTPUTS, 'Q7S'],
+  // QA-QH are bus drivers (TI SN74HC595: VOH 4.3 V at -6 mA from 4.5 V,
+  // 35 mA continuous); QH' is a standard output, the default.
+  outputDrive: (pad) => (SN74HC595_OUTPUTS.includes(pad) ? HC_BUS_OUTPUT : undefined),
+  // The element's state dots (IC74HC595.ts `values`, Q0..Q7).
+  onOutput: (element, pad, high) => {
+    const i = SN74HC595_OUTPUTS.indexOf(pad);
+    if (i < 0) return;
+    const el = element as unknown as { values?: unknown };
+    const values = Array.isArray(el.values) && el.values.length === 8 ? [...el.values] : [0, 0, 0, 0, 0, 0, 0, 0];
+    values[i] = high ? 1 : 0;
+    el.values = values;
   },
 });
+
+// ─── 7-segment display on a canvas with no board: lit by the circuit ────────
+
+/**
+ * With no board on the canvas the display is LED dies in the netlist, one per
+ * segment of each digit (simulation/benchParts, and BENCH_MAPPERS in
+ * componentToSpice), and a segment is lit while the solve puts a visible
+ * current through its die: behind a row of switches, a gate or a counter,
+ * whichever way its common is turned. With a board the solve has no such
+ * branches and this writes nothing.
+ *
+ * Nor does it write for a display the netlist leaves out: one with no common
+ * wired, and one with a chip's output on a pin (a decoder, a shift register),
+ * which follows its pins through the handlers below, as with a board. Two
+ * writers on one element would take turns: the pins light it at every edge
+ * of the chip and this darkens it at every solve.
+ */
+function attachSevenSegmentToCircuit(element: HTMLElement, componentId: string): () => void {
+  const colonKey = branchKey(sevenSegmentColonSource(componentId));
+  // A die is an LED: one with nothing limiting its current (a segment wired
+  // straight across the supply) burns, and takes the display with it, as a
+  // single LED does. Said once; the canvas then shows the part burnt and the
+  // solver opens it until the next Run.
+  let burnt = false;
+  /** Take the display from the pins, or give it back: what they say now. */
+  const own = (s: SevenSegState, owner: SevenSegState['owner']) => {
+    if (s.owner === owner) return;
+    const was = s.owner;
+    s.owner = owner;
+    // On a board's clock: no light is integrated while another owner shows
+    // the display, and the pins start a fresh window when they get it back.
+    if (owner === 'pins') s.persistence?.restart();
+    else s.persistence?.stop();
+    if (owner !== 'pins') {
+      // A write the pins left waiting must not land over the new owner's.
+      if (s.flushTimer !== null) clearTimeout(s.flushTimer);
+      s.flushTimer = null;
+      return;
+    }
+    // Back to the pins from the circuit: every enabled digit shows the
+    // segment levels they hold, the others nothing. From the engine the
+    // element is left as it painted it, until a pin moves.
+    if (was !== 'circuit') return;
+    show7SegLive(element, s);
+    if (s.colon !== null) (element as unknown as { colonValue: boolean }).colonValue = s.colon;
+  };
+  const update = () => {
+    const sim = useSimulatorStore.getState();
+    const s = get7SegState(element);
+    if (sim.boards.length > 0) return own(s, 'pins');
+    // A canvas the digital engine evaluates (a counter of flip-flops and its
+    // display) has no solve to read: the engine paints the display itself,
+    // by the rule its LEDs follow (enginePaints).
+    if (digitalEnginePaints()) return own(s, 'engine');
+    // A display drawn with more digits than it has commons (five to eight)
+    // shows on every digit what its one set of dies does.
+    const wired = sevenSegmentWiredDigits(s.digits);
+    const readings = Array.from({ length: wired }, (_, d) =>
+      SEGMENT_NAMES.map((name) => solvedLedBranch(sevenSegmentSenseKey(componentId, d, name))),
+    );
+    const colon = solvedLedBranch(colonKey);
+    // The netlist leaves the display out where its common is open and where
+    // a chip's output is on one of its pins: there its pins decide.
+    if (colon.kind === 'none' && readings.every((digit) => digit.every((r) => r.kind === 'none'))) {
+      return own(s, 'pins');
+    }
+    own(s, 'circuit');
+    // Compared with what the element shows, not only with what was written
+    // last: the canvas re-applies the saved `values` (all dark) to the
+    // element whenever one of the display's properties is edited.
+    const shown = (element as unknown as { values?: unknown }).values;
+    let changed = !Array.isArray(shown) || shown.length !== s.digits * SEGMENT_NAMES.length;
+    for (let d = 0; d < s.digits; d++) {
+      for (let i = 0; i < SEGMENT_NAMES.length; i++) {
+        const r = readings[wired === 1 ? 0 : d]![i]!;
+        // No stable current, or a destructive one: nothing limits it.
+        if ((r.kind === 'unstable' || r.kind === 'over') && !burnt) {
+          burnt = true;
+          reportLedBurnout(
+            componentId,
+            r.kind === 'over' ? r.current : Infinity,
+            `7-segment display's segment ${SEGMENT_NAMES[i]}`,
+          );
+        }
+        const now = r.kind === 'lit' && r.brightness * LED_RATED_MAX_A >= SEGMENT_LIT_A ? 1 : 0;
+        if (s.digitValues[d][i] !== now) {
+          s.digitValues[d][i] = now;
+          changed = true;
+        } else if (!changed && ((shown as unknown[])[d * SEGMENT_NAMES.length + i] ? 1 : 0) !== now) {
+          changed = true;
+        }
+      }
+    }
+    if (changed) flush7SegValues(element);
+    if (colon.kind !== 'none') {
+      const el = element as unknown as { colon: boolean; colonValue: boolean };
+      el.colon = true;
+      el.colonValue = colon.kind === 'lit' && colon.brightness * LED_RATED_MAX_A >= SEGMENT_LIT_A;
+    }
+  };
+  const unsubscribe = useElectricalStore.subscribe((state, prev) => {
+    if (
+      state.branchCurrents !== prev.branchCurrents ||
+      state.timeWaveforms !== prev.timeWaveforms ||
+      state.window !== prev.window
+    ) {
+      update();
+    }
+  });
+  // The canvas changes hands with no solve published: a flip-flop put on it
+  // gives it to the engine, a board takes it from both.
+  const unsubscribeCanvas = useSimulatorStore.subscribe((state, prev) => {
+    if (state.components !== prev.components || state.boards !== prev.boards) update();
+  });
+  update();
+  return () => {
+    unsubscribe();
+    unsubscribeCanvas();
+  };
+}
 
 // ─── 7-segment display (direct-drive, when connected directly to Arduino) ────
 
 PartSimulationRegistry.register('7segment', {
-  attachEvents: (element, simulator, getArduinoPinHelper, _componentId, getPinResolver) => {
-    const pinManager = (simulator as any).pinManager;
-    if (!pinManager) return () => {};
+  attachEvents: (element, simulator, getArduinoPinHelper, componentId, getPinResolver) => {
+    const pinManager = (simulator as { pinManager?: DisplayPinChannels } | null)?.pinManager;
+    if (!pinManager) return attachSevenSegmentToCircuit(element, componentId);
 
     const unsubscribers: (() => void)[] = [];
+    // Whatever clock an earlier attach left goes first: the pins are seeded
+    // below at once, so the display shows their levels before a window closes.
+    unbindSevenSegClock(element);
+    sevenSegPinAttaches.set(element, (sevenSegPinAttaches.get(element) ?? 0) + 1);
+    unsubscribers.push(() => {
+      const n = (sevenSegPinAttaches.get(element) ?? 1) - 1;
+      if (n > 0) sevenSegPinAttaches.set(element, n);
+      else sevenSegPinAttaches.delete(element);
+    });
     const s = get7SegState(element);
+    // First, so that who owns the display is known before the pins are
+    // seeded below: where the solve or the engine shows it, their levels are
+    // recorded and not written.
+    unsubscribers.push(attachSevenSegmentToCircuit(element, componentId));
 
-    // Phase 5 migration of the mixed-mode simulator project: prefer the
-    // PinResolver path so digit-select pins driven through a BJT (the
-    // classic multiplexed 7-segment topology) get SPICE-aware HIGH/LOW
-    // detection instead of relying on the `[C, B]` PASSIVE_PIN_PAIRS
-    // shortcut.  Falls back to direct pinManager + getArduinoPinHelper
-    // for harnesses or builds without Phase 0.
+    // DynamicComponent hands a resolver for every pin; harnesses without one
+    // go to the board's pin manager directly.
     const useResolver = typeof getPinResolver === 'function';
+    const canvas = useSimulatorStore.getState();
 
-    // Figure out which digit-select pins this display exposes and subscribe
-    // to whichever ones are actually wired. Polarity: HIGH = digit enabled.
+    /**
+     * What a display pin carries, `traced` being the pin the wire walk finds
+     * driving it (a board pad, a chip's output, or null for none); null when
+     * nothing can be followed. A pin behind a transistor switch follows the
+     * base's drive through the switch, a pin on a board pad (on its node, or
+     * across resistors) the pad's drive, open while the guest does not drive
+     * it, and any other its resolver.
+     */
+    const feedOf = (pinName: string, traced: number | null): PinFeed | null => {
+      const onPin = traced !== null && traced >= 0;
+      const onBoard = onPin && !isSyntheticChipPin(traced!);
+      if (onPin) {
+        // The trace reaches a switch's base through the transistor's C-B shortcut.
+        const sw = displayPinSwitch(canvas, componentId, pinName);
+        if (sw) {
+          const base = levelFeed(pinManager, traced!);
+          return switchFeed(sw, onBoard ? padFeed(pinManager, traced!, base) : base);
+        }
+      }
+      let level: PinFeed | null = null;
+      if (useResolver) {
+        const resolver: PinResolver | null = getPinResolver!(pinName);
+        if (resolver) level = resolverFeed(resolver);
+      } else if (onPin) {
+        level = levelFeed(pinManager, traced!);
+      }
+      if (!level) return null;
+      // Beyond a transistor the pad drives the base, not this pin.
+      return onBoard && !crossesActiveDevice(canvas, componentId, pinName) ? padFeed(pinManager, traced!, level) : level;
+    };
+    /**
+     * Apply what a feed says now, and at every notice of a change. One edge
+     * can come on two channels (a pad's drive and its level): applying the
+     * same level twice changes nothing.
+     */
+    const follow = (feed: PinFeed, apply: (state: PinState) => void) => {
+      apply(feed.read());
+      unsubscribers.push(feed.watch(() => apply(feed.read())));
+    };
+
+    // Which digit-select pins this display exposes, and what each is wired
+    // to. A digit is selected on LOW for a common cathode and on HIGH for a
+    // common anode (digitSelected), read at every edge like the segments'
+    // rule.
+    //
+    // A select pin the trace answers with no driver for is not followed: null
+    // (nothing wired) or a negative number (a supply rail, GND or VCC alike:
+    // the trace cannot tell them apart). DynamicComponent hands a resolver for
+    // every pin, wired or not, and that resolver reads such a pin FLOATING or
+    // LOW whatever rail it is on, which would deselect a display whose common
+    // is on a rail (one a 74HC595 drives, say). A pin tied to a rail keeps its
+    // digit selected (the common is connected); a display with no driven
+    // select pin at all selects every digit (below).
     const digitPinNames: string[] = s.digits === 1
       ? ['COM.1', 'COM.2']                                       // 1-digit: both COM pins map to digit 0
       : Array.from({ length: s.digits }, (_, i) => `DIG${i + 1}`); // 2/3/4-digit: DIG1..DIGn
     let digitPinsWired = 0;
+    const railTied = new Set<number>();
+    const selects: Array<{ digitIdx: number; feed: PinFeed }> = [];
     for (let d = 0; d < digitPinNames.length; d++) {
       const pinName = digitPinNames[d];
       const digitIdx = s.digits === 1 ? 0 : d;
-      if (useResolver) {
-        const resolver = getPinResolver!(pinName);
-        if (!resolver) continue;
+      const traced = getArduinoPinHelper(pinName);
+      if (traced === null) continue; // open: no driver
+      if (traced < 0) {
+        // On a supply rail: always enabled, nothing to follow.
         digitPinsWired++;
-        // Seed initial state — important when the wire is already
-        // settled at sim start (e.g. examples that hard-wire a COM to GND).
-        handle7SegDigit(element, digitIdx, resolver.getCurrentState() === 'HIGH');
-        unsubscribers.push(
-          resolver.onChange((state) => {
-            handle7SegDigit(element, digitIdx, state === 'HIGH');
-          }),
-        );
-      } else {
-        const pin = getArduinoPinHelper(pinName);
-        if (pin === null) continue;
-        digitPinsWired++;
-        unsubscribers.push(
-          pinManager.onPinChange(pin, (_: number, state: boolean) => {
-            handle7SegDigit(element, digitIdx, state);
-          }),
-        );
+        railTied.add(digitIdx);
+        continue;
+      }
+      const feed = feedOf(pinName, traced);
+      if (!feed) continue;
+      digitPinsWired++;
+      selects.push({ digitIdx, feed });
+    }
+    // Each digit as its wiring says now (the state outlives every attach): no
+    // select pin driven or tied means direct drive, every digit selected so
+    // segment writes show at once; otherwise a digit whose common is on a rail
+    // and that nothing else selects is lit for good, one a driven pin selects
+    // follows that pin (seeded below), and one whose common is not wired at
+    // all carries no current and is dark.
+    const followed = new Set(selects.map((sel) => sel.digitIdx));
+    let blanked = false;
+    for (let d = 0; d < s.digits; d++) {
+      if (followed.has(d) && digitPinsWired > 0) continue;
+      const on = digitPinsWired === 0 || railTied.has(d);
+      s.digitEnabled[d] = on;
+      if (!on && s.digitValues[d].some(Boolean)) {
+        s.digitValues[d] = [0, 0, 0, 0, 0, 0, 0, 0];
+        blanked = true;
       }
     }
-    // No digit-select pin wired → direct drive (common cathode tied to GND,
-    // or a single display being lit unconditionally). Enable every digit
-    // so segment writes propagate immediately.
-    if (digitPinsWired === 0) {
-      for (let d = 0; d < s.digits; d++) s.digitEnabled[d] = true;
+    if (blanked && s.owner === 'pins') flush7SegValues(element);
+    for (const { digitIdx, feed } of selects) {
+      follow(feed, (state) => handle7SegDigit(element, digitIdx, digitSelected(element, state)));
     }
 
-    // Subscribe to A-G + DP segment pins.
+    // Subscribe to A-G + DP segment pins. Lit on HIGH, or on LOW for a
+    // common anode (segmentLit), read at every edge so a change of the
+    // property takes effect at the next one.
     for (let i = 0; i < SEGMENT_NAMES.length; i++) {
-      const seg = SEGMENT_NAMES[i];
-      if (useResolver) {
-        const resolver = getPinResolver!(seg);
-        if (!resolver) continue;
-        handle7SegSegment(element, i, resolver.getCurrentState() === 'HIGH');
-        unsubscribers.push(
-          resolver.onChange((state) => {
-            handle7SegSegment(element, i, state === 'HIGH');
-          }),
-        );
-      } else {
-        const arduinoPin = getArduinoPinHelper(seg);
-        if (arduinoPin === null) continue;
-        unsubscribers.push(
-          pinManager.onPinChange(arduinoPin, (_: number, state: boolean) => {
-            handle7SegSegment(element, i, state);
-          }),
-        );
-      }
+      const feed = feedOf(SEGMENT_NAMES[i], getArduinoPinHelper(SEGMENT_NAMES[i]));
+      if (feed) follow(feed, (state) => handle7SegSegment(element, i, segmentLit(element, state)));
     }
 
     // CLN (colon, clock-style displays): drives the element's colonValue.
     // Also flip `colon` on so the two dots render at all — wokwi-7segment
     // hides them unless clock mode is enabled, and a wired CLN pin is the
-    // clearest signal the user wants a clock face.
+    // clearest signal the user wants a clock face. The colon dots share the
+    // display's common, so they light on the same level as a segment.
     {
       const setColon = (state: boolean) => {
+        s.colon = state;
+        // The circuit and the engine light the colon themselves.
+        if (s.owner !== 'pins') return;
         const el = element as unknown as { colon: boolean; colonValue: boolean };
         el.colon = true;
         el.colonValue = state;
       };
-      if (useResolver) {
-        const resolver = getPinResolver!('CLN');
-        if (resolver) {
-          setColon(resolver.getCurrentState() === 'HIGH');
-          unsubscribers.push(resolver.onChange((state) => setColon(state === 'HIGH')));
-        }
-      } else {
-        const arduinoPin = getArduinoPinHelper('CLN');
-        if (arduinoPin !== null) {
-          unsubscribers.push(
-            pinManager.onPinChange(arduinoPin, (_: number, state: boolean) => setColon(state)),
-          );
-        }
-      }
+      const feed = feedOf('CLN', getArduinoPinHelper('CLN'));
+      if (feed) follow(feed, (state) => setColon(segmentLit(element, state)));
     }
 
-    return () => unsubscribers.forEach((u) => u());
+    // On a board with a guest clock the segments show what the eye sees of
+    // them over a window of that clock (persistence of vision), so a state
+    // that lasts no time, or microseconds, never shows. Bound after the seed:
+    // the display shows the levels it was attached with until a window closes.
+    const board = readSevenSegClock(simulator);
+    if (board) unsubscribers.push(bindSevenSegClock(element, board));
+
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      unsubscribers.forEach((u) => u());
+    };
   },
-  // Called by SimulatorCanvas for boards without a local simulator (e.g.
-  // ESP32 via QEMU backend). Dispatch by pin name.
+  // The canvas echoes every board pin wired straight to the display by name.
+  // A display attached to the board's pins (above) follows those pins itself,
+  // so the echo only matters where attachEvents found no pin manager.
   onPinStateChange: (pinName: string, state: boolean, element: HTMLElement) => {
+    // Applied twice, the echo's fallback below would select digit 0 whenever
+    // a segment moved with no digit selected (the blanking between digits of
+    // a multiplexed display), and digit 0 would show every other digit.
+    if (sevenSegPinAttaches.has(element)) return;
     const upper = pinName.toUpperCase();
     const segIdx = SEGMENT_INDEX[upper];
     if (segIdx !== undefined) {
-      // For the QEMU path we don't see the digit-select pins, so fall back
-      // to legacy direct-drive: ensure digit 0 is enabled.
+      // A select pin the echo does not report (a common on a rail or left
+      // open) never selects a digit here: fall back to direct drive and
+      // make sure digit 0 is selected.
       const s = get7SegState(element);
       if (!s.digitEnabled.some(Boolean)) s.digitEnabled[0] = true;
-      handle7SegSegment(element, segIdx, state);
+      handle7SegSegment(element, segIdx, segmentLit(element, state));
       return;
     }
     if (upper === 'COM.1' || upper === 'COM.2') {
-      handle7SegDigit(element, 0, state);
+      handle7SegDigit(element, 0, digitSelected(element, state));
       return;
     }
     if (upper === 'CLN') {
       const el = element as unknown as { colon: boolean; colonValue: boolean };
       el.colon = true;
-      el.colonValue = state;
+      el.colonValue = segmentLit(element, state);
       return;
     }
     const dm = upper.match(/^DIG(\d+)$/);
     if (dm) {
-      handle7SegDigit(element, parseInt(dm[1], 10) - 1, state);
+      handle7SegDigit(element, parseInt(dm[1], 10) - 1, digitSelected(element, state));
     }
   },
 });

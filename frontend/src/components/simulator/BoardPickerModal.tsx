@@ -1,3 +1,4 @@
+import { BoardFallbackIcon } from '../ui/CustomIcons';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -6,10 +7,7 @@ import { BOARD_KIND_LABELS } from '../../types/board';
 
 /** Neutral chip glyph for overlay-registered boards without a bespoke icon. */
 const PRO_FALLBACK_ICON = (
-  <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-    <rect x="3" y="3" width="10" height="10" rx="2" fill="#8b5cf6" />
-    <rect x="5.5" y="5.5" width="5" height="5" rx="1" fill="#1e1b2e" />
-  </svg>
+  <BoardFallbackIcon />
 );
 
 
@@ -24,8 +22,8 @@ const BOARD_DESCRIPTIONS: Record<BoardKind, string> = {
   esp32: 'Xtensa LX6 dual-core, WiFi+BT, 34 GPIO (QEMU)',
   'esp32-s3': 'Xtensa LX7 dual-core, WiFi+BT, AI accel (QEMU)',
   'esp32-c3': 'RISC-V single-core, WiFi+BLE, 22 GPIO (QEMU)',
-  'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO (QEMU)',
-  'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
+  'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO',
+  'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 36 GPIO',
   'stm32h7-core-v13': 'STM32H743 Cortex-M7, 32MB SDRAM, 1024×600 LTDC, MicroPython + LVGL (Renode)',
   'esp32-4848s040': 'ESP32-S3, 8MB PSRAM, 4" 480×480 touch panel, MicroPython + LVGL (QEMU)',
   'waveshare-rp2350-lcd4': 'RP2350B, 4" 480×480 touch panel, MicroPython + LVGL (QEMU)',

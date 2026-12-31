@@ -58,7 +58,7 @@ How the binaries are built and where their sources are: [docs/BUILD-QEMU.md](doc
 
 > **Everything below is the README of upstream Velxio, unchanged**: the file of
 > [davidmonterocrespo24/velxio](https://github.com/davidmonterocrespo24/velxio) at commit
-> [`8de13642`](https://github.com/davidmonterocrespo24/velxio/blob/8de136422d8382b397f40777476ce2091136627f/README.md) (2026-11-25), the last commit of
+> [`8aca695c`](https://github.com/davidmonterocrespo24/velxio/blob/8aca695c9b6496cf83a80cd4e9668f2588b2cd52/README.md) (2026-12-31), the last commit of
 > upstream that this branch contains.
 
 # Velxio: Arduino & Embedded Board Emulator
@@ -134,6 +134,19 @@ docker run -d \
 
 Then open <http://localhost:3080>. Tail logs any time with
 `docker logs -f velxio`.
+
+**Browsers.** Velxio runs in the page, with no plugin: the simulators are
+WebAssembly and JavaScript, so it needs a current browser with WebAssembly
+and Web Workers (Chrome, Edge, Firefox, Safari). The automated browser tests
+run in Chromium, so Chrome and Edge are the tested ones; please report
+anything that breaks in Firefox or Safari. Flashing a real board from the
+browser uses Web Serial, which only desktop Chrome, Edge and Opera have; in
+other browsers that option is not offered.
+
+**Tablets and phones.** Under 768 px wide the editor switches to Code and
+Circuit tabs, and the canvas takes touch: one finger pans, drags a part or
+draws a wire from a pin, two fingers pinch to zoom. A keyboard still helps
+for writing code.
 
 > The self-hosted image runs the Arduino, Raspberry Pi Pico and ESP32
 > families. STM32, Raspberry Pi Linux, the ESP32-C6 and the partner boards
@@ -463,7 +476,7 @@ Suggestions, bug reports, and pull requests are welcome at [github.com/davidmont
 
 If you'd like to support the project financially, see the [Support the Project](#support-the-project) section above or sponsor directly at [github.com/sponsors/davidmonterocrespo24](https://github.com/sponsors/davidmonterocrespo24).
 
-> **Note:** All contributors must sign a Contributor License Agreement (CLA) so that the dual-licensing model remains valid. A CLA check runs automatically on pull requests.
+> **Note:** All contributors must sign the [Contributor License Agreement](CLA.md) (CLA) so that the dual-licensing model remains valid. A CLA check runs automatically on pull requests: sign once by commenting `I have read the CLA Document and I hereby sign the CLA` on your pull request.
 
 ## License
 

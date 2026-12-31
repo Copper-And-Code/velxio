@@ -18,6 +18,14 @@
  */
 import type React from 'react';
 import type { ESP32BoardOptions } from '../types/boardOptions';
+import type { BoardFirmware } from './boardFirmware';
+import type {
+  DacDrive,
+  PinDrive,
+  PowerInputRange,
+  ResetPin,
+} from '../simulation/spice/boardPinGroups';
+import type { ComponentRating } from '../simulation/verify/componentRatings';
 import {
   BOARD_KIND_LABELS,
   BOARD_KIND_FQBN,
@@ -26,7 +34,10 @@ import {
   BOARD_SUPPORTS_MICROPYTHON,
   registerPiFamilyKind,
   type BoardKind,
+  type BoardLedVisuals,
+  type OnboardLed,
 } from '../types/board';
+import { OWN_SEED_FILES } from './ownBoardSeeds';
 
 /** Structural contract for an overlay-provided in-browser board simulator.
  *  Mirrors the surface the store already uses on RP2040Simulator — the store
@@ -68,7 +79,8 @@ export type BuiltInSdSlot =
    * already register the slot themselves may leave them out.
    */
   | { bus: 'spi'; csPin: number; sck?: number; mosi?: number; miso?: number }
-  /** A slot on the chip's own SDMMC host: no bus to share, no select to gate. */
+  /** A slot on the chip's own SD host (an ESP32's SDMMC, an STM32's SDIO): no
+   *  bus to share, no select to gate. */
   | { bus: 'sdmmc' };
 
 export interface ProBoardDef {
@@ -79,6 +91,10 @@ export interface ProBoardDef {
   fqbn: string | null;
   /** One-line picker description. */
   description: string;
+  /** The board is for paying users (proBoardGate.ts isProBoardKind): it has the
+   *  PRO badge, and whoever installed the gate is asked before it is placed and
+   *  before it starts, as for this tree's own Pro boards. */
+  paid?: boolean;
   /** The board's custom-element tag. The overlay's import must have run
    *  customElements.define for it before the board is placed. */
   tag: string;
@@ -108,7 +124,7 @@ export interface ProBoardDef {
   /** ESP32 run-path routing: the base chip the board carries. Routes the run
    *  through the ESP32 bridge path and picks the machine/engine type. Omit for
    *  boards that provide createSimulator (RP2350 class) or AVR/RP2040. */
-  esp32Family?: 'esp32' | 'esp32-s3' | 'esp32-c3' | 'esp32-c6' | 'esp32-p4' | 'esp32-c5';
+  esp32Family?: 'esp32' | 'esp32-s3' | 'esp32-s31' | 'esp32-c3' | 'esp32-c6' | 'esp32-p4' | 'esp32-c5';
   /** QEMU-Linux run-path routing: route this kind through the Raspberry Pi
    *  bridge (backend qemu WebSocket, VFS panel, boot terminal). The overlay
    *  must also register a matching backend profile for the kind. */
@@ -132,8 +148,24 @@ export interface ProBoardDef {
    *  shell right before the auto-run command executes. */
   quietBoot?: boolean;
   /** Canvas renderer. Receives the placed board's props; return a React node.
-   *  When omitted, the canvas renders `<tag id=... style=absolute@x,y>`. */
-  render?: (props: { id: string; x: number; y: number; running: boolean }) => React.ReactNode;
+   *  When omitted, the canvas renders `<tag id=... style=absolute@x,y>`.
+   *  `onboardLeds` is what the canvas worked out for the LEDs below, handed
+   *  over only while the board runs. */
+  render?: (props: {
+    id: string;
+    x: number;
+    y: number;
+    running: boolean;
+    onboardLeds?: BoardLedVisuals;
+  }) => React.ReactNode;
+  /**
+   * The LEDs on the board itself: which pin lights which one, and at which
+   * level. The overlay's version of BOARD_ONBOARD_LEDS, which is keyed by the
+   * BoardKind union and so can never name a pro board. The canvas lights them
+   * as it lights an open board's (polarity, PWM duty, the first pixel of a
+   * WS2812) and hands the result to `render`; the ids are the element's.
+   */
+  onboardLeds?: readonly OnboardLed[];
   /** pinInfo name -> GPIO number (power/ground pins -> -1). Falls back to the
    *  generic numeric parse when omitted. Return null for "not mine". */
   pinToNumber?: (pinName: string) => number | null;
@@ -170,12 +202,37 @@ export interface ProBoardDef {
     gnd: string[];
     vcc_pins: string[];
     aux?: { volts: number; pins: string[] };
+    /**
+     * The pads where an outside supply powers the board, each with the range
+     * it takes (BoardPinGroup.powerInputs). Declare them when they are not
+     * the pads of `aux`: without this the circuit check sends a supply to
+     * those.
+     */
+    powerInputs?: Record<string, PowerInputRange>;
+    /** The output pins' driver and its limits (BoardPinGroup.pinDrive). Absent, a pin is an ideal source. */
+    pinDrive?: PinDrive;
+    /** What the chip's analog outputs carry (BoardPinGroup.dac), on a board with no `pinDrive`. */
+    dac?: DacDrive;
     /** What a GPIO pad takes at most, its chip and its rule (BoardPinGroup.gpioMax). */
     gpioMax?: { volts: number; chip: string; rule: string };
+    /** The chip's reset pin (BoardPinGroup.reset), of a board whose bridge takes `setResetPin`. */
+    reset?: ResetPin;
   };
+  /**
+   * What each supply pad takes at most, with the name the circuit check calls
+   * the board by: the overlay's version of its entry in COMPONENT_RATINGS
+   * (simulation/verify/componentRatings.ts), which can never name a pro board.
+   * Without it a supply above what a pad takes passes the check in silence.
+   */
+  ratings?: ComponentRating;
   /** In-browser simulator factory (e.g. the RP2350/Hazard3 emulator). The pm
    *  argument is the store's PinManager instance. */
   createSimulator?: (pm: unknown) => ProBoardSimulator;
+  /** What the board takes as a program (its chip, the form `loadFirmware`
+   *  reads, its flash), which "Upload firmware" turns a file into. An ESP32
+   *  board has it from its esp32Family; without either the board takes no
+   *  firmware file. */
+  firmware?: BoardFirmware;
   /** Load compiled firmware into a createSimulator() instance at run time —
    *  the overlay owns the whole sequence (PIO attach, binary load, the
    *  board's own I2C chips, ...). `program` is the compiled artifact exactly as the store
@@ -195,9 +252,8 @@ export interface ProBoardDef {
    *  Mic toggle that streams the computer's microphone into it. */
   builtInMicrophone?: boolean;
   /** The board carries a camera fed from the host webcam (CameraToggle in the
-   *  canvas header; the bridge implements pushCameraFrame). An object form
-   *  caps the injected JPEG size for drivers with tight frame buffers. */
-  builtInCamera?: boolean | { maxFrameBytes?: number };
+   *  board's dock; the bridge implements sendCameraFrame). */
+  builtInCamera?: boolean;
   /** Display-controller identity for panel autodetect probes. Vendor
    *  libraries (M5GFX and friends) identify a board by reading the panel's
    *  RDDID over SPI with the display's own chip-select — and reject the
@@ -430,6 +486,30 @@ export function getBoardLineSupport(kind: string): BoardLineSupport | undefined 
   return boardLineSupport.get(kind);
 }
 
+// ── Resistors a board has soldered on its own pads ─────────────────────────
+// The pull-ups of an I2C bus, the 1.5 kOhm of a USB D+, the pull-down of a
+// button: a schematic hangs them on a pad beside the chip, and they are in the
+// circuit of whatever is wired there. None unless registered, per kind like
+// the seams above.
+export interface PadLoad {
+  /** The pad's name on the board. */
+  pad: string;
+  /** Where they take the pad with nothing else on it: the board's supply (BoardPinGroup.vcc), 0, or between. */
+  volts: number;
+  /** Through how many ohms. */
+  ohms: number;
+}
+
+const boardPadLoads = new Map<string, readonly PadLoad[]>();
+
+export function registerBoardPadLoads(kind: string, loads: readonly PadLoad[]): void {
+  boardPadLoads.set(kind, loads);
+}
+
+export function getBoardPadLoads(kind: string): readonly PadLoad[] {
+  return boardPadLoads.get(kind) ?? [];
+}
+
 /**
  * Seed files for a board kind in a given language mode, or undefined when the
  * board carries no seed of its own (the editor's family default applies).
@@ -439,7 +519,7 @@ export function getBoardSeedFiles(
   kind: string,
   mode: 'arduino' | 'micropython' | 'espidf' | 'python',
 ): Array<{ name: string; content: string }> | undefined {
-  const files = registry.get(kind)?.defaultFiles?.[mode];
+  const files = (registry.get(kind)?.defaultFiles ?? OWN_SEED_FILES[kind])?.[mode];
   return files && files.length ? files : undefined;
 }
 

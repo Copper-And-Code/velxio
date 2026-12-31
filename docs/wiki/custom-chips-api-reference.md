@@ -64,9 +64,11 @@ typedef int32_t vx_pin;          // Opaque handle returned by vx_pin_register
 ```
 
 Use `VX_OUTPUT_LOW` / `VX_OUTPUT_HIGH` instead of `VX_OUTPUT` when you want
-the pin to power up at a known level. This eliminates the brief window
-between `vx_pin_register` and your first `vx_pin_write` during which a plain
-`VX_OUTPUT` pin would default to LOW.
+the pin to power up at a known level: they drive it from `vx_pin_register`
+on. A plain `VX_OUTPUT` pin drives nothing until your first `vx_pin_write`:
+until then the line is left to the rest of the circuit, a pull resistor or
+another driver, in every host. This is what a bus output (a MISO, a TX)
+wants, and what a reset or enable line does not.
 
 ### `vx_pin_register`
 
@@ -158,7 +160,23 @@ says.
 void vx_pin_dac_write(vx_pin p, double voltage);
 ```
 
-Drive an analog voltage on a pin. Used by DAC chips.
+Drive an analog voltage on a pin. Used by DAC chips. On the boards whose
+chips run beside QEMU (an ESP32 on the QEMU path, an STM32) it does nothing
+yet.
+
+### `vx_pin_pwm_write`
+
+```c
+void vx_pin_pwm_write(vx_pin p, double duty);
+```
+
+Report a PWM duty cycle on a pin, from `0.0` to `1.0` (the host clamps it).
+A driver stage that chops its output says "half", not "high": the load on
+the other end of the wire reads the duty, as a motor's speed or an LED's
+brightness, where a bare digital level would make every speed look like
+full throttle. The pin's digital level stays as it was; `vx_pin_write`
+moves that. On a pin the diagram wires to nothing it does nothing, and on
+the boards whose chips run beside QEMU it does nothing yet.
 
 ### `vx_pin_set_mode`
 
@@ -283,6 +301,43 @@ static void on_pulse(void* ud, vx_pin pin, int value) {
     vx_pin_write(s->out, !s->state);
     s->state = !s->state;
   }
+}
+```
+
+### Text attributes
+
+```c
+vx_attr  vx_attr_register_string(const char* name, const char* default_val);
+uint32_t vx_attr_string_len(vx_attr a);
+uint32_t vx_attr_string_read(vx_attr a, char* buf, uint32_t cap);
+```
+
+For a parameter that is text: a device id, a start time, a preset name.
+Register it from `chip_setup()`. The value comes from the part's `attrs` in
+`diagram.json` (a Wokwi project brings them with its import); `chip.json`'s
+`attributes` and the part inspector hold numbers only. When the diagram gives
+no value, the chip reads `default_val`.
+
+`vx_attr_string_len` is the value's length in UTF-8 bytes, without the NUL.
+`vx_attr_string_read` copies at most `cap - 1` bytes into `buf`, always ends
+them with a NUL, and returns how many bytes it copied. A buffer of
+`vx_attr_string_len(a) + 1` bytes holds the whole value; a shorter one cuts
+it at a byte, which can split a character that takes more than one.
+
+Each read takes the diagram's value its own way: `"3.3V"` is `3.3` to
+`vx_attr_read` and `"3.3V"` to `vx_attr_string_read`, and `42` is `"42"` to a
+text attribute. A number is read from the text as `parseFloat` reads it, so
+`"0x40"` is `0`. Both simulators, the browser and the ESP32 worker, read the
+same values.
+
+```c
+static vx_attr start;
+
+void chip_setup(void) {
+  start = vx_attr_register_string("start", "2024-01-01 00:00");
+  char when[32];
+  vx_attr_string_read(start, when, sizeof when);
+  vx_log(when);   // the diagram's "start", or the default
 }
 ```
 
@@ -497,6 +552,11 @@ Keep a transfer armed as well: a bit-banged master reads MISO before its byte
 is in, and it reads the buffer. The field used to be reserved, so a chip that
 leaves it 0 keeps the buffer contract exactly as described above.
 
+If `on_exchange` fails (a failed `assert`, a bad pointer), the master reads
+`0xFF` for that byte, the level an undriven MISO line idles at, in the
+browser and on an ESP32 board alike. The Output panel says where the chip
+stopped.
+
 ### Re-arming
 
 The chip is **not** automatically armed for the next transfer. Call
@@ -593,6 +653,13 @@ host bridges them automatically: every byte the sketch sends with
 `Serial.write()` triggers your `on_rx` callback. Your `vx_uart_write` calls
 land in `Serial.read()`'s buffer.
 
+A chip can attach more than one UART: each `vx_uart_attach` returns the next
+handle (0, 1, 2, ...), each handle is wired by its own `rx` and `tx` pins, and
+`vx_uart_write` sends on the handle it names (it returns false for a handle
+the chip was not given). Attach every UART in `chip_setup`: on the boards
+whose chips run in the simulator's server (ESP32 under QEMU), a UART attached
+later is on no wire, and the Output panel says so.
+
 ---
 
 ## Timers and time
@@ -663,7 +730,14 @@ typedef int32_t vx_buffer;
 
 vx_buffer vx_framebuffer_init(uint32_t* out_width, uint32_t* out_height);
 void      vx_buffer_write    (vx_buffer buf, uint32_t offset, const void* data, uint32_t data_len);
+void      vx_buffer_read     (vx_buffer buf, uint32_t offset, void* data, uint32_t data_len);
 ```
+
+`vx_buffer_read` copies bytes of the framebuffer back into the chip's
+memory, for a chip that keeps its picture only there and reads a pixel back
+to blend or scroll it. Both calls stop at the end of the buffer: the bytes
+past it are neither written nor read. A chip whose `chip.json` declares no
+`display` still gets a 128x64 buffer.
 
 ### Pixel format
 
@@ -768,11 +842,13 @@ storage the device owns.
 void vx_log(const char* msg);
 ```
 
-Print a message to the host's chip log (browser dev console, prefixed with
-`[chip:<componentId>]`).
+Print a message to the chip's log: the **Output** panel, under the chip's
+own group, on every board (the browser's developer console gets it too,
+prefixed with `[chip:<componentId>]`). The panel keeps the last 200 lines of
+each chip.
 
 `printf` also works — it's routed through WASI's `fd_write` syscall to the
-same log.
+same log, a line at a time.
 
 ```c
 vx_log("EEPROM ready");

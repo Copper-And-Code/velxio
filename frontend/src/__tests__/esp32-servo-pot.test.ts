@@ -135,6 +135,7 @@ function makeEsp32Shim() {
       triggerPinChange: vi.fn(),
       // The real PinManager's side table: 0 until an engine reports a frequency.
       getPwmFreq: vi.fn().mockReturnValue(0),
+      getPwmValue: vi.fn().mockReturnValue(0),
     },
     setPinState: vi.fn(),
     isRunning: vi.fn().mockReturnValue(true),
@@ -280,12 +281,18 @@ describe('Servo — ESP32 PWM subscription', () => {
     expect(shim._unsubPwm).toHaveBeenCalled();
   });
 
-  it('does NOT subscribe to onPinChange (AVR cycle measurement)', () => {
+  it('reads nothing from the edges of a guest whose clock is not here (a backend QEMU)', () => {
+    // They come when the socket brings them: what lies between two of them is
+    // no pulse. The engines with a clock here: servo-pulse-range.test.ts.
     const shim = makeEsp32Shim();
-    const el = makeElement();
+    const el = makeElement() as any;
     logic().attachEvents!(el, shim as any, pinMap({ PWM: 13 }), 'servo-no-pin');
+    const before = el.angle;
 
-    expect(shim.pinManager.onPinChange).not.toHaveBeenCalled();
+    const onEdge = shim.pinManager.onPinChange.mock.calls[0][1] as (pin: number, high: boolean) => void;
+    onEdge(13, true);
+    onEdge(13, false);
+    expect(el.angle).toBe(before);
   });
 });
 
@@ -321,6 +328,39 @@ describe('Servo — RP2040 timing-based measurement', () => {
 
     // RP2040 path sets onPinChangeWithTime
     expect(rp.onPinChangeWithTime).toBeTypeOf('function');
+  });
+
+  /** One servo pulse of `us` microseconds on `pin`, starting at `atMs`. */
+  const pulse = (rp: any, pin: number, atMs: number, us: number) => {
+    rp.onPinChangeWithTime(pin, true, atMs);
+    rp.onPinChangeWithTime(pin, false, atMs + us / 1000);
+  };
+
+  it('two servos on one Pico both follow their own pin, and the scope keeps its edges', () => {
+    const rp = new RP2040Simulator({} as never) as any; // the mock ignores its PinManager
+    const scope = vi.fn();
+    rp.onPinChangeWithTime = scope; // the store puts the oscilloscope's sink here
+    const a = makeElement() as any;
+    const b = makeElement() as any;
+    const offA = logic().attachEvents!(a, rp, pinMap({ PWM: 2 }), 'servo-a');
+    const offB = logic().attachEvents!(b, rp, pinMap({ PWM: 3 }), 'servo-b');
+
+    pulse(rp, 2, 0, 1472); // 90 degrees
+    pulse(rp, 3, 5, 544); // 0 degrees
+    pulse(rp, 3, 25, 2400); // 180 degrees
+    expect({ a: a.angle, b: b.angle }).toEqual({ a: 90, b: 180 });
+    expect(scope).toHaveBeenCalledTimes(6);
+
+    // Removing one leaves the other measuring, and the scope fed.
+    offA!();
+    pulse(rp, 3, 45, 1472);
+    pulse(rp, 2, 65, 544);
+    expect({ a: a.angle, b: b.angle }).toEqual({ a: 90, b: 90 });
+    expect(scope).toHaveBeenCalledTimes(10);
+
+    // The last one gone, the slot is the scope's again, not null.
+    offB!();
+    expect(rp.onPinChangeWithTime).toBe(scope);
   });
 });
 

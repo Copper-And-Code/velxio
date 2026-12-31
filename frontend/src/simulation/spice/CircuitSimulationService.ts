@@ -27,14 +27,19 @@
  *     — those bindings live in the wiring file (start.ts).
  *   - No SPICE-engine knowledge — that's in the adapters.
  */
-import { buildInputFromStore } from './storeAdapter';
-import { buildNetlist, sanitizeSpiceId } from './NetlistBuilder';
+import { buildInputFromStore, liveParts } from './storeAdapter';
+import { deadPadsOf } from '../supplyCuts';
+import { batchReplaying } from './edgeBatch';
+import { beginEdgeSolve } from './edgeSolveHold';
+import { buildNetlist, sanitizeSpiceId, type NetHold } from './NetlistBuilder';
+import { isGateLoadCard } from './gateLoad';
 import type { NodeMemoryCell, SwitchMemoryCell, TimeWaveforms } from './types';
 import { digitalGatesEnabled, isAllDigital } from '../digital/digitalGateEngine';
-import { PadTimeline, stateKey, type WindowResult, type WindowState } from './PadTimeline';
+import { PadTimeline, stateKey, type PadEdge, type WindowResult, type WindowState } from './PadTimeline';
 import { transientShortfall } from './transientShortfall';
 import { mixCaptures } from './waveformStats';
-import type { SolveAnalysis, SolveResult } from './ports/SolverPort';
+import type { SolveAnalysis, SolveResult, SolveVector } from './ports/SolverPort';
+import { digitalPowerUpLevels, gateOutputLevel } from '../digital/latchHandoff';
 
 /** What the service needs from the simulator store. */
 export interface SimulatorStorePort {
@@ -151,6 +156,8 @@ export interface ElectricalSnapshot {
   /** Lower-case names of the deck's V-sources, so a consumer can tell a pad's
    *  own source apart from the rest of what holds its net. */
   voltageSources?: string[];
+  /** How well each net is held (BuildNetlistResult.netHold). */
+  netHold?: ReadonlyMap<string, NetHold>;
 }
 
 /** What the service needs from the scheduler. */
@@ -343,6 +350,12 @@ interface ReactiveDevice {
   /** A capacitor's two nodes ('0' is ground). */
   a?: string;
   b?: string;
+  /**
+   * A gate's input load on a feedback loop (gateLoad.ts): settled in under a
+   * nanosecond. A step starts it where it was (the latch keeps its state
+   * through the step's initial conditions) but never runs for it alone.
+   */
+  fast?: boolean;
 }
 
 /** The top-level C and L cards of a netlist. */
@@ -359,7 +372,11 @@ export function reactiveDevicesOf(netlist: string): ReactiveDevice[] {
     if (kind !== 'C' && kind !== 'L') continue;
     const t = line.split(/\s+/);
     if (t.length < 4) continue;
-    out.push(kind === 'C' ? { name: t[0]!, kind, a: t[1]!, b: t[2]! } : { name: t[0]!, kind });
+    if (kind === 'C') {
+      out.push({ name: t[0]!, kind, a: t[1]!, b: t[2]!, ...(isGateLoadCard(t[0]!) ? { fast: true } : {}) });
+    } else {
+      out.push({ name: t[0]!, kind });
+    }
   }
   return out;
 }
@@ -558,6 +575,8 @@ function stepNeedsS(
   const half = reactiveStateOf(result, devices, stopS / 2);
   let need = 0;
   for (const d of devices) {
+    // A gate's input load is wherever its loop put it (ReactiveDevice.fast).
+    if (d.fast) continue;
     const target = goal.get(d.name);
     const x = end.get(d.name);
     if (target === undefined || x === undefined) continue;
@@ -583,6 +602,23 @@ interface Onset {
   guestMs?: number | null;
 }
 
+/** One pin of a board, as its edges tell of it. */
+interface Pad {
+  board: string;
+  /** Its source among the deck's (padSources), or -1: it has none. */
+  index: number;
+  /**
+   * The last level it reported, and when. A rebuild collects pin states before
+   * it solves; an edge that lands while it solves is in neither the deck nor
+   * the new timeline, and this is what puts it back.
+   */
+  volts: number;
+  at: number;
+}
+
+/** The answer to an edge that nobody waits for: it is on the timeline. */
+const TAKEN: Promise<void> = Promise.resolve();
+
 /** A step the circuit takes from where it was at a pad edge (see `step`). */
 interface StepRun {
   /** The pad state it was run into (stateKey). */
@@ -597,6 +633,13 @@ interface StepRun {
    * way (velxio/velxio-prod#107).
    */
   follow?: boolean;
+  /**
+   * The state it was run into is a PWM pad's mean (pwmStepFrom): the curve
+   * is where the circuit is on average on its way to the mix of the split
+   * states, not a state it is ever in, so the oscilloscope keeps what it
+   * showed before.
+   */
+  pwm?: boolean;
 }
 
 export class CircuitSimulationService {
@@ -646,6 +689,7 @@ export class CircuitSimulationService {
      *  axis, so the readers get a window that starts at 0. */
     start?: number;
     sourcedNets: Set<string>;
+    netHold: ReadonlyMap<string, NetHold>;
     /** The deck's capacitors and inductors (reactiveDevicesOf). */
     reactive: ReactiveDevice[];
     /** How long a step of this deck takes to settle, when the deck is a
@@ -739,6 +783,12 @@ export class CircuitSimulationService {
 
   /** The last pad edge seen: what began the state the pads hold. */
   private lastEdge: Onset | null = null;
+  /** The last edge whose arrival was read off the page's clock (arrivedAt). */
+  private readonly arrival = { batch: 0, board: '', guestMs: 0, wallMs: 0 };
+  /** An edge of a batch that is this much later on the board's clock has its
+   *  arrival read again: the page takes the edges of so short a time in less
+   *  than a window can show. */
+  private static readonly ARRIVAL_STEP_MS = 0.25;
   /** The edge that asked for the rebuild under way, if one did. */
   private healEdge: Onset | null = null;
   /** The step published last, by pad state: a window that publishes that
@@ -798,8 +848,8 @@ export class CircuitSimulationService {
 
   /** V-source name of each pad as the deck emits it. */
   private padSources: string[] = [];
-  /** `${boardId}|${pinName}` → index into padSources. */
-  private padIndex = new Map<string, number>();
+  /** Every pad that reported a level or has a source, by board and by the pin's name (padOf). */
+  private pads = new Map<string, Map<string, Pad>>();
   /**
    * The hardware-PWM pads of the deck that drive a static load
    * (BuildNetlistResult.staticPads), with the duty and HIGH level the deck was
@@ -848,13 +898,6 @@ export class CircuitSimulationService {
    */
   private healRequests = new Map<string, number>();
   private static readonly HEAL_RETRY_MS = 250;
-  /**
-   * The last level every pad reported, keyed like padIndex, with the time.
-   * A rebuild collects pin states before it solves; an edge that lands while
-   * it solves is in neither the deck nor the new timeline, and this is what
-   * puts it back.
-   */
-  private recentLevels = new Map<string, { volts: number; at: number }>();
   private rebuildStartedAt = 0;
 
   // ── Memory: the parts that keep a state between solves ────────────────
@@ -966,11 +1009,12 @@ export class CircuitSimulationService {
   ) {}
 
   /**
-   * Permanently stop the orchestration loop. Work already on the chain
-   * still completes (its Promise was already scheduled), but no further
-   * tick, window or edge schedules any. A test fixture that disposes the
-   * scheduler without this would have the next window throw "call
-   * loadCircuit first" from a timer, forever.
+   * Permanently stop the orchestration loop: no further tick, window or edge
+   * schedules any work, and the solve that is under way is the last. Nothing
+   * comes of it, for the next page's service may have the solver and the
+   * store by then.
+   * A test fixture that disposes the scheduler without this would have the
+   * next window throw "call loadCircuit first" from a timer, forever.
    */
   stop(): void {
     this.stopped = true;
@@ -986,7 +1030,7 @@ export class CircuitSimulationService {
     this.deckShape = null;
     this.pwmPads = [];
     this.healRequests.clear();
-    this.recentLevels.clear();
+    this.pads.clear();
     if (this.memoryRebuildTimer !== null) {
       clearTimeout(this.memoryRebuildTimer);
       this.memoryRebuildTimer = null;
@@ -1050,6 +1094,11 @@ export class CircuitSimulationService {
     if (this.trace.length > 40) this.trace.shift();
   }
 
+  /** Resolves when the work asked for so far is done and published. Never rejects. */
+  whenPublished(): Promise<void> {
+    return this.chain;
+  }
+
   /** Queue `fn` behind whatever the solver is doing. Never rejects. A step
    *  being followed holds still while it runs: the work may replace it
    *  (another press, a pad edge), and until it publishes, the curve it is
@@ -1074,21 +1123,38 @@ export class CircuitSimulationService {
     return this.chain;
   }
 
+  /** Whose canvas it is now: the digital gate engine's to evaluate
+   *  (isAllDigital), where nothing is solved here, and whether it holds no
+   *  board. */
+  private canvasOwner(): { engine: boolean; boardless: boolean } {
+    const canvas = this.simStore.getState() as { components: unknown[]; boards?: unknown[] };
+    const boardless = (canvas.boards?.length ?? 0) === 0;
+    return {
+      engine: digitalGatesEnabled() && isAllDigital(canvas.components as never[], boardless),
+      boardless,
+    };
+  }
+
   /** Full rebuild + solve of the deck, coalesced: ticks asked for while one
    *  runs fold into a single one after it. */
   async tick(): Promise<void> {
     if (this.stopped) return;
-    if (
-      digitalGatesEnabled() &&
-      isAllDigital((this.simStore.getState() as { components: unknown[] }).components as never[])
-    ) {
-      return;
-    }
+    if (this.canvasOwner().engine) return;
     if (this.tickQueued) return;
     this.tickQueued = true;
     await this.run(async () => {
       this.tickQueued = false;
       if (this.stopped) return;
+      // Asked again when its turn comes: a project loads in several writes
+      // (its boards, its parts, its wires), and a solve asked for between
+      // two of them waits behind the one before, which on a cold page is
+      // the seconds the engine takes to boot. By then a canvas with no
+      // board may be the digital engine's, and solving it here would
+      // publish a circuit whose flip-flops have no model. A canvas with a
+      // board keeps the solve it was asked for, as it always has: what a
+      // board canvas of gates should get is another question.
+      const owner = this.canvasOwner();
+      if (owner.engine && owner.boardless) return;
       try {
         await this.runSolve();
       } catch (err) {
@@ -1114,46 +1180,149 @@ export class CircuitSimulationService {
    * sketch wrote it, or it is wired to nothing) asks for a rebuild, at
    * most once per HEAL_RETRY_MS: the rebuild reads the live pin states,
    * so it carries the level. See `healRequests` for why not once per deck.
+   *
+   * `solved`: the level is one that a solve of the circuit put on the pad.
+   * That is no news here. Only a source that the deck still has on such a pad
+   * has to follow it, or it would hold the net where the program left it.
    */
-  async handleMcuEdge(
-    boardId: string, pinName: string, state: boolean, vcc: number,
+  handleMcuEdge(
+    boardId: string,
+    pinName: string,
+    state: boolean,
+    vcc: number,
+    guestMs: number | null = null,
+    solved = false,
+  ): Promise<void> {
+    if (solved && this.padOf(boardId, pinName).index < 0) return TAKEN;
+    return this.padMoved(boardId, pinName, state ? vcc : 0, guestMs, false);
+  }
+
+  /**
+   * An analog output of the MCU (a channel of its DAC) moved to `volts`: as an
+   * edge in all, but that it may go on for ever, a wave at any rate, which the
+   * timeline makes a few states of (PadTimeline).
+   */
+  handlePadVolts(
+    boardId: string,
+    pinName: string,
+    volts: number,
     guestMs: number | null = null,
   ): Promise<void> {
-    if (this.stopped) return;
-    const key = `${boardId}|${pinName}`;
-    const volts = state ? vcc : 0;
-    const at = nowMs();
-    this.recentLevels.set(key, { volts, at });
-    this.lastEdge = { wallMs: at, board: boardId, guestMs };
-    const index = this.padIndex.get(key);
-    if (index === undefined || !this.timeline) {
-      if (!this.loadedContext) {
-        // The rebuild this asks for starts the new state at this edge.
-        this.healEdge ??= this.lastEdge;
-        void this.tick();
-        return;
-      }
-      const asked = this.healRequests.get(key);
-      if (asked !== undefined && at - asked < CircuitSimulationService.HEAL_RETRY_MS) return;
-      this.healRequests.set(key, at);
-      this.healEdge ??= this.lastEdge;
-      this.note({ heal: key, tickQueued: this.tickQueued, busy: this.busy });
-      void this.tick();
-      return;
+    return this.padMoved(boardId, pinName, volts, guestMs, true);
+  }
+
+  /**
+   * Every edge of every pad comes through here, a few hundred thousand a
+   * second from a display whose bus the sketch makes on two pins: it is a plain
+   * function that keeps the edge, and only the one that opens a window waits
+   * for anything.
+   */
+  private padMoved(
+    boardId: string,
+    pinName: string,
+    volts: number,
+    guestMs: number | null,
+    analog: boolean,
+  ): Promise<void> {
+    if (this.stopped) return TAKEN;
+    const pad = this.padOf(boardId, pinName);
+    const timeline = pad.index < 0 ? null : this.timeline;
+    const opens = timeline !== null && this.windowTimer === null;
+    const at = this.arrivedAt(boardId, guestMs, opens);
+    pad.volts = volts;
+    pad.at = at;
+    const edge: PadEdge = {
+      index: pad.index,
+      volts,
+      wallMs: at,
+      guestMs,
+      board: boardId,
+      analog,
+      batch: this.arrival.batch,
+    };
+    this.lastEdge = edge;
+    if (!timeline) {
+      this.healPad(boardId, pinName, edge);
+      return TAKEN;
     }
     this.edgeCount++;
-    const opens = this.windowTimer === null;
     // The first edge after a settled spell starts the window it opens: from
     // the last close it was mostly the state before the edge, and the LED of
     // every Blink fell back to its old brightness for one window after each
     // toggle (see `settled`).
-    if (opens && this.settled) this.timeline.restartAt(at);
+    if (opens && this.settled) timeline.restartAt(at);
     this.settled = false;
-    this.timeline.record({ index, volts, wallMs: at, guestMs, board: boardId });
-    if (opens) {
-      this.windowTimer = setTimeout(() => this.closeWindow(), CircuitSimulationService.PUBLISH_WINDOW_MS);
-      if (!this.streaming) await this.run(() => this.publishInstant());
+    timeline.record(edge);
+    if (!opens) return TAKEN;
+    this.windowTimer = setTimeout(() => this.closeWindow(), CircuitSimulationService.PUBLISH_WINDOW_MS);
+    return this.streaming ? TAKEN : this.answerEdge(boardId);
+  }
+
+  /**
+   * When an edge arrived, on the page's clock. That clock is read for every
+   * edge that comes by itself, but not for every one of a batch (edgeBatch.ts):
+   * those lie on their board's clock, and what the page's says of them only
+   * places the last (PadTimeline), so one that is within ARRIVAL_STEP_MS of the
+   * board's time after an edge whose arrival was read came when that one did.
+   * `opens`: a window starts at this one (restartAt), which has its own.
+   */
+  private arrivedAt(boardId: string, guestMs: number | null, opens: boolean): number {
+    const last = this.arrival;
+    const batch = guestMs === null ? 0 : batchReplaying();
+    if (batch !== 0 && batch === last.batch && boardId === last.board && !opens) {
+      const since = guestMs! - last.guestMs;
+      if (since >= 0 && since < CircuitSimulationService.ARRIVAL_STEP_MS) return last.wallMs;
     }
+    last.batch = batch;
+    last.board = boardId;
+    last.guestMs = guestMs ?? 0;
+    last.wallMs = nowMs();
+    return last.wallMs;
+  }
+
+  /** Solve the state that an edge brought, at once. The board's ADC waits for
+   *  this answer (edgeSolveHold.ts). */
+  private async answerEdge(boardId: string): Promise<void> {
+    const done = beginEdgeSolve(boardId);
+    try {
+      await this.run(() => this.publishInstant());
+    } finally {
+      done();
+    }
+  }
+
+  /** An edge of a pad that has no source in the deck, or came before there was one. */
+  private healPad(boardId: string, pinName: string, edge: Onset): void {
+    if (!this.loadedContext) {
+      // The rebuild this asks for starts the new state at this edge.
+      this.healEdge ??= edge;
+      this.tickForEdge(boardId);
+      return;
+    }
+    const key = `${boardId}|${pinName}`;
+    const asked = this.healRequests.get(key);
+    if (asked !== undefined && edge.wallMs - asked < CircuitSimulationService.HEAL_RETRY_MS) return;
+    this.healRequests.set(key, edge.wallMs);
+    this.healEdge ??= edge;
+    this.note({ heal: key, tickQueued: this.tickQueued, busy: this.busy });
+    this.tickForEdge(boardId);
+  }
+
+  private padOf(boardId: string, pinName: string): Pad {
+    let board = this.pads.get(boardId);
+    if (!board) this.pads.set(boardId, (board = new Map()));
+    let pad = board.get(pinName);
+    if (!pad) board.set(pinName, (pad = { board: boardId, index: -1, volts: 0, at: -Infinity }));
+    return pad;
+  }
+
+  /** A rebuild that answers an edge of `boardId`: its ADC waits for it
+   *  (edgeSolveHold.ts), until the work on the chain then is done (a tick
+   *  asked for while one is queued folds into that one). */
+  private tickForEdge(boardId: string): void {
+    const done = beginEdgeSolve(boardId);
+    void this.tick();
+    void this.chain.then(done, done);
   }
 
   /**
@@ -1171,7 +1340,15 @@ export class CircuitSimulationService {
     if (this.stopped || !this.timeline || !this.loadedContext) return;
     const levels = this.timeline.current();
     const key = stateKey(levels);
-    if (this.pwmSplit(levels)) {
+    const split = this.pwmSplit(levels);
+    if (split) {
+      // Entered at an edge, it starts where the circuit is, as any state
+      // does (pwmStepFrom).
+      if (this.step?.key !== key) {
+        const onset = this.lastEdge ?? { wallMs: nowMs() };
+        const step = await this.pwmStepFrom(split, key, onset, this.stateAt(onset), this.loadedContext.settleS);
+        if (step) this.step = step;
+      }
       const ms = CircuitSimulationService.PUBLISH_WINDOW_MS;
       await this.publishStates([{ key, levels, ms }], { key, levels, ms: 0 }, ms);
       return;
@@ -1280,9 +1457,134 @@ export class CircuitSimulationService {
       const start = from.get(d.name) ?? target;
       if (start === undefined) continue;
       ic.push({ device: d.name, value: start });
-      if (target === undefined || !sameReactiveState(d.kind, start, target)) moves = true;
+      if (!d.fast && (target === undefined || !sameReactiveState(d.kind, start, target))) moves = true;
     }
     return moves ? ic : null;
+  }
+
+  /**
+   * The step into a state whose static PWM pads sit at their mean (pad state
+   * `key`, split into `split`), from `from` (stateAt at `onset`), or null
+   * when there is none to run (see stepStart) (velxio/velxio-prod#245).
+   *
+   * The circuit is never in that state: it goes through the split states,
+   * and where it settles is their operating points weighted by their shares
+   * of the period (mixedReactiveState). It does not get there at once. Taken
+   * as settled there, a fan written 128 from rest was at half speed in the
+   * circuit at the edge, only its part easing toward it, and the step out of
+   * the PWM started from that settled mean wherever the shaft really was:
+   * practice 27.1's fan jumped from 8345 to 8429 rpm when the sketch went
+   * from 240 to 255, and a burst of PWM from rest jumped to half speed at the
+   * edge that ended it.
+   *
+   * That mean is what a winding that conducts all period long averages
+   * (motorCircuit's model): driven by its switch, then by its flyback path.
+   * Such a circuit moves with the dynamics of the split state that conducts,
+   * toward the mean. So the step is that state's own transient (runStep),
+   * started as far from its operating point as the circuit is from the mean,
+   * and read shifted onto the mean: one transient, as for any other edge. The
+   * state that conducts is the one whose capacitors and inductors sit
+   * furthest from rest. The start is taken on the side of that state's
+   * operating point the circuit can be on (between the split states'
+   * operating points and `from`); a start mirrored across the operating point
+   * moves the same way in a linear circuit, and the curve is mirrored back.
+   */
+  private async pwmStepFrom(
+    split: ReadonlyArray<{ levels: number[]; weight: number }>, key: string, onset: Onset,
+    from: Map<string, number> | null, settleS = this.loadedContext?.settleS,
+  ): Promise<StepRun | null> {
+    const ctx = this.loadedContext;
+    if (!ctx || settleS === undefined || ctx.reactive.length === 0 || !from) return null;
+    if (!this.scheduler.solvePadState) return null;
+    const subs: Array<{ levels: number[]; key: string; weight: number; vec: StateVectors; goal: Map<string, number> }> = [];
+    for (const sub of split) {
+      const subKey = stateKey(sub.levels);
+      const vec = await this.vectorsFor(sub.levels, subKey);
+      if (!vec) return null;
+      subs.push({ ...sub, key: subKey, vec, goal: reactiveStateOf(vec.result, ctx.reactive, null) });
+    }
+    const mix = mixedReactiveState(subs.map((s) => ({ result: s.vec.result, weight: s.weight })), ctx.reactive);
+    // The devices with a state on both sides, and whether any has to move.
+    // A gate's input load (ReactiveDevice.fast) settles within each level:
+    // it starts at the driven state's value and decides nothing below.
+    const devices = ctx.reactive.filter((d) => mix.has(d.name) && subs.every((s) => s.goal.has(d.name)));
+    const slow = devices.filter((d) => !d.fast);
+    if (!slow.some((d) => {
+      const start = from.get(d.name);
+      return start !== undefined && !sameReactiveState(d.kind, start, mix.get(d.name)!);
+    })) {
+      return null;
+    }
+    // The split state that conducts: its devices furthest from rest, each
+    // measured against the largest it is in any split state.
+    let driven = subs[0]!;
+    let best = -1;
+    for (const s of subs) {
+      let score = 0;
+      for (const d of slow) {
+        const peak = Math.max(...subs.map((o) => Math.abs(o.goal.get(d.name)!)));
+        if (peak > 0) score += Math.abs(s.goal.get(d.name)!) / peak;
+      }
+      if (score > best) {
+        best = score;
+        driven = s;
+      }
+    }
+    // How far each start of a side falls outside what the circuit can be in.
+    const outside = (sign: number): number => {
+      let sum = 0;
+      for (const d of slow) {
+        const at = driven.goal.get(d.name)!;
+        const start = at + sign * ((from.get(d.name) ?? mix.get(d.name)!) - mix.get(d.name)!);
+        const known = [...subs.map((s) => s.goal.get(d.name)!), from.get(d.name) ?? at];
+        const lo = Math.min(...known);
+        const hi = Math.max(...known);
+        const tol = reactiveTolerance(d.kind, lo, hi);
+        const span = Math.max(hi - lo, tol);
+        if (start < lo - tol) sum += (lo - start) / span;
+        else if (start > hi + tol) sum += (start - hi) / span;
+      }
+      return sum;
+    };
+    const sign = outside(1) <= outside(-1) ? 1 : -1;
+    const ic = devices.map((d) => ({
+      device: d.name,
+      value: d.fast
+        ? driven.goal.get(d.name)!
+        : driven.goal.get(d.name)! + sign * ((from.get(d.name) ?? mix.get(d.name)!) - mix.get(d.name)!),
+    }));
+    const run = await this.runStep(driven.levels, driven.key, ic, onset, driven.vec, settleS);
+    if (!run) return null;
+    // Every vector read back shifted from the driven state's operating point
+    // onto the mean of the split states' (mirrored back when the start was).
+    const last = (r: SolveResult, name: string): number | undefined => {
+      const v = r.vectors.get(name);
+      return v && v.real.length > 0 ? v.real[v.real.length - 1] : undefined;
+    };
+    const vectors = new Map<string, SolveVector>();
+    for (const [name, v] of run.result.vectors) {
+      const at = last(driven.vec.result, name);
+      if (at === undefined) continue;
+      let mean = 0;
+      let known = true;
+      for (const s of subs) {
+        const x = last(s.vec.result, name);
+        if (x === undefined) {
+          known = false;
+          break;
+        }
+        mean += s.weight * x;
+      }
+      if (!known) continue;
+      const real = new Float64Array(v.real.length);
+      for (let i = 0; i < real.length; i++) real[i] = mean + sign * (v.real[i]! - at);
+      vectors.set(name, { name, real, imag: null });
+    }
+    const result: SolveResult = { ...run.result, vectors };
+    const capture = this.extract(result, ctx, true).timeWaveforms;
+    if (!capture) return null;
+    capture.oneShot = run.capture.oneShot;
+    return { key, capture, result, pwm: true };
   }
 
   /**
@@ -1572,6 +1874,7 @@ export class CircuitSimulationService {
    *  that state (every pad whose level differs from what it holds) and
    *  resolved once. */
   private async vectorsFor(levels: number[], key: string): Promise<StateVectors | null> {
+    if (this.stopped) return null;
     const hit = this.cache.get(key);
     if (hit) {
       this.cacheHitCount++;
@@ -1732,7 +2035,7 @@ export class CircuitSimulationService {
   ): void {
     const emitted = new Map(voltageSources.map((vs) => [vs.toLowerCase(), vs] as const));
     const sources: string[] = [];
-    const index = new Map<string, number>();
+    const pads: Pad[] = [];
     const levels: number[] = [];
     const pwm: Array<{ index: number; duty: number; high: number }> = [];
     for (const board of boards) {
@@ -1743,14 +2046,15 @@ export class CircuitSimulationService {
         if (state.type === 'pwm' && staticPads.has(lower)) {
           pwm.push({ index: sources.length, duty: state.duty ?? 0, high: board.vcc });
         }
-        index.set(`${board.id}|${pinName}`, sources.length);
+        pads.push(this.padOf(board.id, pinName));
         sources.push(name);
-        levels.push(state.type === 'digital' ? (state.v ?? 0) : (state.duty ?? 0) * board.vcc);
+        levels.push(state.type === 'pwm' ? (state.duty ?? 0) * board.vcc : (state.v ?? 0));
       }
     }
     const samePads = sameShape && sources.length === this.padSources.length && sources.every((s, i) => s === this.padSources[i]);
     this.padSources = sources;
-    this.padIndex = index;
+    for (const board of this.pads.values()) for (const pad of board.values()) pad.index = -1;
+    pads.forEach((pad, index) => (pad.index = index));
     this.pwmPads = pwm;
     this.solverLevels = levels.slice();
     if (!samePads) {
@@ -1759,10 +2063,9 @@ export class CircuitSimulationService {
     }
     const now = nowMs();
     this.timeline = new PadTimeline(levels, now);
-    for (const [key, i] of index) {
-      const recent = this.recentLevels.get(key);
-      if (recent && recent.at >= this.rebuildStartedAt && recent.volts !== levels[i]) {
-        this.timeline.record({ index: i, volts: recent.volts, wallMs: now, guestMs: null, board: key.slice(0, key.indexOf('|')) });
+    for (const { board, index, volts, at } of pads) {
+      if (at >= this.rebuildStartedAt && volts !== levels[index]) {
+        this.timeline.record({ index, volts, wallMs: now, guestMs: null, board });
       }
     }
     // The rebuild publishes the state the pads hold, unless an edge it put
@@ -1797,14 +2100,11 @@ export class CircuitSimulationService {
       this.switchMemory = new Map();
       this.nodeMemory = new Map();
     }
-    // P4: a runtime-destroyed part is excluded from the netlist so it actually
-    // goes open — its current stops and anything it fed loses power (cascading
-    // failure), the way real hardware behaves once a component burns out.
-    const burnt = state.burntComponents;
-    const liveComponents =
-      burnt && burnt.size > 0 ? state.components.filter((c) => !burnt.has(c.id)) : state.components;
     const snap = {
-      components: liveComponents,
+      // P4: a runtime-destroyed part is excluded from the netlist so it actually
+      // goes open — its current stops and anything it fed loses power (cascading
+      // failure), the way real hardware behaves once a component burns out.
+      components: liveParts(state),
       wires: state.wires,
       boards: state.boards.map((b) => ({
         id: b.id,
@@ -1814,14 +2114,32 @@ export class CircuitSimulationService {
           b.boardKind,
           state.wires as never,
         ) as never,
+        deadPads: deadPadsOf(b.id),
       })),
     };
     const input = buildInputFromStore(snap as Parameters<typeof buildInputFromStore>[0]);
     // The analysis the deck's card runs, with the start-up a periodic source
     // settles through before the stored window (velxio/velxio-prod#143).
-    input.memory = { switches: this.switchMemory, nodes: this.nodeMemory };
+    const seq = state.hydrationSeq;
+    // A latch with no memory starts where the digital engine left it (#250),
+    // or, on a canvas that opened on ngspice and never ran there, where the
+    // digital engine would power the same circuit up without its probes
+    // (velxio/velxio-prod#284). Asked only for a latch the deck has no memory
+    // of, so the power-up is settled at most once per solve.
+    let powerUp: Map<string, 0 | 1> | undefined;
+    input.memory = {
+      switches: this.switchMemory,
+      nodes: this.nodeMemory,
+      handoff: (key) => {
+        const level = gateOutputLevel(seq ?? -1, key);
+        if (level !== undefined) return level;
+        powerUp ??= digitalPowerUpLevels(state.components as never, state.wires as never);
+        return powerUp.get(key);
+      },
+    };
     const built = buildNetlist(input);
-    const { netlist, pinNetMap, nets, voltageSources, sourcedNets, staticPads, memoryCells, nodeMemoryCells } = built;
+    const { netlist, pinNetMap, nets, voltageSources, sourcedNets, netHold, staticPads, memoryCells, nodeMemoryCells } =
+      built;
     let analysis = built.analysis;
     const padNames = new Set<string>();
     for (const b of input.boards) {
@@ -1876,6 +2194,7 @@ export class CircuitSimulationService {
 
     const loadStart = nowMs();
     await this.scheduler.loadCircuit(netlist, pinNetMap);
+    if (this.stopped) return;
     const loadMs = nowMs() - loadStart;
     // A step-response deck the circuit enters from a known state is solved
     // as an operating point first: when the circuit already sits there, the
@@ -1910,6 +2229,7 @@ export class CircuitSimulationService {
     } else {
       await this.scheduler.resolveDc();
     }
+    if (this.stopped) return;
     this.lastRebuildMs = nowMs() - this.rebuildStartedAt;
     if (this.lastRebuildMs > this.maxRebuildMs) this.maxRebuildMs = this.lastRebuildMs;
     this.note({ rebuilt: this.rebuildCount, ms: Math.round(this.lastRebuildMs), loadMs: Math.round(loadMs) });
@@ -1930,6 +2250,7 @@ export class CircuitSimulationService {
       period: analysis.kind === 'tran' ? analysis.period : undefined,
       start: analysis.kind === 'tran' && analysis.start ? Number(analysis.start) : undefined,
       sourcedNets,
+      netHold,
       reactive,
       settleS: padSettleS,
       switchSettleS,
@@ -1979,8 +2300,15 @@ export class CircuitSimulationService {
         CircuitSimulationService.stepElapsedS(shot, onset) < (stepUnderWay.capture.time.at(-1) ?? 0)
           ? stepUnderWay
           : null;
-      const ic = kept || this.pwmSplit(levels) ? null : this.stepStart(vec, carried, settleS);
-      const step = kept ?? (ic ? await this.runStep(levels, key, ic, onset, vec, settleS, follow) : null);
+      const split = kept ? null : this.pwmSplit(levels);
+      const ic = kept || split ? null : this.stepStart(vec, carried, settleS);
+      const step =
+        kept ??
+        (split
+          ? await this.pwmStepFrom(split, key, onset, carried, settleS)
+          : ic
+            ? await this.runStep(levels, key, ic, onset, vec, settleS, follow)
+            : null);
       if (step) {
         this.step = step;
       } else if (analysis.kind === 'tran') {
@@ -2062,12 +2390,15 @@ export class CircuitSimulationService {
     mix?: ReadonlyArray<{ result: SolveResult; weight: number }>,
   ): void {
     const ctx = this.loadedContext;
-    if (!ctx) return;
+    if (!ctx || this.stopped) return;
     // The pad state a step was run into publishes the step beside its
     // operating point: the curve is what the circuit does from the edge on,
     // the operating point where it ends up (ElectricalSnapshot.stepWaveforms).
     // Any other state ends it.
-    const step = key !== undefined && !synthetic && this.step?.key === key ? this.step : null;
+    const step =
+      key !== undefined && this.step?.key === key && (synthetic ? this.step.pwm === true : !this.step.pwm)
+        ? this.step
+        : null;
     if (!step) this.step = null;
     this.current = { op: vec.result, step, ...(synthetic && mix ? { mix } : {}) };
     // The capture published is this state's own or none (see
@@ -2076,7 +2407,7 @@ export class CircuitSimulationService {
     const own = synthetic ? splitCapture : vec.timeWaveforms;
     const timeWaveforms = ctx.analysisKind === 'tran' ? own : undefined;
     if (ctx.analysisKind !== 'tran') this.lastTimeWaveforms = undefined;
-    else if (step) this.lastTimeWaveforms = step.capture;
+    else if (step && !step.pwm) this.lastTimeWaveforms = step.capture;
     else if (own) this.lastTimeWaveforms = own;
     else if (vec.timeWaveforms) this.lastTimeWaveforms = vec.timeWaveforms;
     const snapshot: ElectricalSnapshot = {
@@ -2091,6 +2422,7 @@ export class CircuitSimulationService {
       warnings: vec.warnings,
       sourcedNets: ctx.sourcedNets,
       voltageSources: ctx.voltageSources.map((vs) => vs.toLowerCase()),
+      netHold: ctx.netHold,
     };
     // A step started by hand goes out along its curve (see `following`),
     // to the pins too: what the work solved on the way was held from them.

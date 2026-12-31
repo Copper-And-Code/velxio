@@ -51,6 +51,8 @@
  *    group, in parallel, with the inductors as shorts.
  *  - An inductor's is L over that resistance, with the capacitors as shorts:
  *    a series RLC decays with 2L/R, and L/R is within that factor of 2.
+ *  - A resistance of WIRE_OHMS or less (an ammeter's shunt, a supply's
+ *    output) joins its nets like a wire (velxio/velxio-prod#247).
  *  - A resistance of PROBE_OHMS or more is a meter's input or a model's leak
  *    (the voltmeter's 10 MΩ, a floating net's pull-down, an open switch), not
  *    a path a real circuit settles through: on an op-amp's output, which the
@@ -60,6 +62,7 @@
  * op-amps differs. What a wrong one costs is bounded by MAX_SETTLE_STEPS.
  */
 import { parseValueWithUnits } from './valueParser';
+import { isGateLoadCard } from './gateLoad';
 
 /** Time constants the start-up runs: e^-7 is 0.09 %, so a meter's mean is
  *  within 0.1 % of the steady state (5 τ would leave 0.7 %). */
@@ -102,6 +105,17 @@ export const DIODE_STEP_DIVISOR = 2;
 
 /** See the module comment: a resistance this large is not a settling path. */
 export const PROBE_OHMS = 10e6;
+
+/**
+ * A resistance this small is a wire for the estimate: an ammeter's 1 mOhm
+ * shunt, a bench supply's 10 mOhm output. Counted as a resistance, it was
+ * all an end of a coil or a capacitor seemed to see: 100 mH in series with
+ * an ammeter looked like a 100 s time constant (the start-up ran its whole
+ * budget, 5 s for a 10 ms circuit), and a capacitor behind an ammeter like
+ * 1 ns (no start-up, a reading taken before it settled). The resistance
+ * past it is the one the circuit settles through (velxio/velxio-prod#247).
+ */
+export const WIRE_OHMS = 0.1;
 
 /** One element card: its letter, its two first nodes and its value. */
 interface Card {
@@ -198,8 +212,9 @@ function netGroups(parsed: readonly Card[], shorts: string) {
     }
     return r;
   };
+  const wire = (c: Card) => c.kind === 'R' && c.value > 0 && c.value <= WIRE_OHMS;
   for (const c of parsed) {
-    if (c.kind === 'V' || c.kind === 'E' || shorts.includes(c.kind)) {
+    if (c.kind === 'V' || c.kind === 'E' || shorts.includes(c.kind) || wire(c)) {
       const ra = find(c.a);
       const rb = find(c.b);
       if (ra !== rb) parent.set(ra, rb);
@@ -239,6 +254,8 @@ export function largestTimeConstant(cards: readonly string[]): number {
   for (const c of parsed) {
     if (!(c.value > 0)) continue;
     if (c.kind === 'C') {
+      // A gate's input load settles in under a nanosecond (gateLoad.ts).
+      if (isGateLoadCard(c.line.trim().split(/\s+/)[0]!)) continue;
       if (forC.same(c.a, c.b) || (forC.held(c.a) && forC.held(c.b))) continue;
       // An end with no path (a peak detector with no load, an op-amp's
       // output) leaves it to whatever drives that end.

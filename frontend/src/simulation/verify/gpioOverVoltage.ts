@@ -23,20 +23,22 @@
  *    and the parts set each net: a 5 V supply behind a resistor, a pot or a
  *    divider across VIN, a 5 V-powered part's output.
  *
- * The solve is skipped on a canvas whose boards run at different voltages: the
- * netlist puts every board's main supply pins on one rail at the first board's
- * voltage, so there an ESP32's 3V3 can solve at 5 V and a pull-up to it would
- * read as an over-voltage. The wiring is still read there.
+ * A pad on a level shifter's channel is left alone. The netlist joins the two
+ * sides (breadboardNets, shiftsLevel), and read as one line the part that
+ * keeps the 5 V off the pad would be what puts it there. So is a line that only
+ * a module's own pull-up takes there (simulation/modulePulls): the pad's
+ * clamp has a fraction of a milliamp of it, which is how every LCD fed at 5 V
+ * runs on an ESP32.
  */
 import type { BuildNetlistInput } from '../spice/types';
-import { buildNetlist } from '../spice/NetlistBuilder';
+import { boardSupplyAt, buildNetlist, outranksSupply, type BoardSupply } from '../spice/NetlistBuilder';
 import { pinNameToArduinoPin } from '../spice/collectPinStates';
 import { UnionFind } from '../spice/unionFind';
-import { breadboardGroupKey, hasInternalNets } from '../../utils/breadboardNets';
+import { breadboardGroupKey, hasInternalNets, shiftsLevel } from '../../utils/breadboardNets';
 import { esp32ChipOf } from '../../types/boardOptions';
 import { isInputOnlyPad } from '../../utils/boardPinMapping';
-import { getBoardLogicFamily } from '../LogicFamilies';
 import { boardPinGroupFor } from '../spice/boardPinGroups';
+import { modulePulls } from '../modulePulls';
 import type { BoardKind } from '../../types/board';
 
 type Board = BuildNetlistInput['boards'][number];
@@ -54,6 +56,7 @@ export interface GpioOverVoltage {
 const CHIP_LABEL: Record<string, string> = {
   esp32: 'ESP32',
   'esp32-s3': 'ESP32-S3',
+  'esp32-s31': 'ESP32-S31',
   'esp32-c3': 'ESP32-C3',
   'esp32-c6': 'ESP32-C6',
   'esp32-c5': 'ESP32-C5',
@@ -84,6 +87,11 @@ export function gpioInputLimit(board: Board): GpioInputLimit | null {
 }
 
 const volts = (v: number) => `${v.toFixed(1)} V`;
+/** A reading next to its limit: one decimal, two when one decimal would print
+ *  the limit itself ("at 3.61 V", not "at 3.6 V — above the 3.6 V";
+ *  velxio/velxio-prod#261). */
+const voltsAgainst = (v: number, limit: number) =>
+  v.toFixed(1) === limit.toFixed(1) ? `${v.toFixed(2)} V` : volts(v);
 /** An ESP32's pad by its GPIO number, any other board's by its pin name. */
 const padName = (board: Board, pin: string) =>
   esp32ChipOf((board.boardKind ?? '') as BoardKind) ? (/^\d+$/.test(pin) ? `GPIO${pin}` : pin) : `pin ${pin}`;
@@ -114,8 +122,37 @@ function wireGroups(input: BuildNetlistInput): (key: string) => string {
   return (key) => uf.find(key);
 }
 
+/** The nets a level shifter's channel is on. */
+function levelShiftedNets(
+  components: ReadonlyArray<{ id: string; metadataId: string }>,
+  pinNetMap: ReadonlyMap<string, string>,
+): Set<string> {
+  const metaOf = new Map(components.map((c) => [c.id, c.metadataId] as const));
+  const nets = new Set<string>();
+  for (const [key, net] of pinNetMap) {
+    const at = key.indexOf(':');
+    const metadataId = metaOf.get(key.slice(0, at));
+    if (metadataId && shiftsLevel(metadataId, key.slice(at + 1))) nets.add(net);
+  }
+  return nets;
+}
+
+/** The nets the pull-up of a module's own board is on. */
+function modulePulledNets(
+  components: ReadonlyArray<{ id: string; metadataId: string }>,
+  pinNetMap: ReadonlyMap<string, string>,
+): Set<string | undefined> {
+  return new Set(
+    components.flatMap((c) =>
+      modulePulls(c)
+        .filter(({ pull }) => pull === 'up')
+        .map(({ pad }) => pinNetMap.get(`${c.id}:${pad}`)),
+    ),
+  );
+}
+
 /** The pins wires reference, per component or board id. */
-function wiredPins(input: BuildNetlistInput): Map<string, Set<string>> {
+export function wiredPinsByPart(input: BuildNetlistInput): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
   for (const wire of input.wires) {
     for (const end of [wire.start, wire.end]) {
@@ -150,7 +187,7 @@ export async function gpioOverVoltages(
     .filter((x): x is { board: Board; limit: GpioInputLimit } => x.limit !== null);
   if (limited.length === 0) return [];
 
-  const wired = wiredPins(input);
+  const wired = wiredPinsByPart(input);
   const group = wireGroups(input);
   const found = new Map<string, GpioOverVoltage>();
 
@@ -162,28 +199,30 @@ export async function gpioOverVoltages(
     if (list) list.push(d);
     else drives.set(g, [d]);
   };
+  // The boards' supply that holds each wire group, of the pads on it.
+  const supplies = new Map<string, { supply: BoardSupply; key: string; what: string }>();
   for (const board of input.boards) {
     const pins = wired.get(board.id);
     if (!pins) continue;
     for (const pin of pins) {
-      if (board.vccPinNames?.includes(pin)) {
-        addDrive(`${board.id}:${pin}`, { volts: board.vcc, what: `${pin} of ${board.id}`, link: false });
-      } else if (board.auxVolts !== undefined && board.auxPinNames?.includes(pin)) {
-        addDrive(`${board.id}:${pin}`, { volts: board.auxVolts, what: `${pin} of ${board.id}`, link: false });
+      const key = `${board.id}:${pin}`;
+      const supply = boardSupplyAt(board, pin);
+      if (supply) {
+        const g = group(key);
+        if (outranksSupply(supply, supplies.get(g)?.supply)) supplies.set(g, { supply, key, what: `${pin} of ${board.id}` });
       } else if (isGpio(board, pin) && canDrive(board, pin)) {
-        // The level its pins drive, which is not always its supply: a
-        // Raspberry Pi takes 5 V in and drives 3.3 V. Every board's: one
-        // checked itself still drives the others (an Uno's pin on a Pico's),
-        // and its own level never passes what its own pads take.
-        const logic = board.boardKind ? getBoardLogicFamily(board.boardKind).vcc : board.vcc;
-        addDrive(`${board.id}:${pin}`, {
-          volts: logic,
-          what: `pin ${pin} of ${board.id}, a ${volts(logic)} board`,
+        // Every board's: one checked itself still drives the others (an Uno's
+        // pin on a Pico's), and its own level never passes what its own pads
+        // take.
+        addDrive(key, {
+          volts: board.vcc,
+          what: `pin ${pin} of ${board.id}, a ${volts(board.vcc)} board`,
           link: true,
         });
       }
     }
   }
+  for (const { supply, key, what } of supplies.values()) addDrive(key, { volts: supply.volts, what, link: false });
   for (const comp of input.components) {
     const info = sourceVolts(comp);
     const pins = wired.get(comp.id);
@@ -194,9 +233,13 @@ export async function gpioOverVoltages(
   }
 
   // ── The wiring ──────────────────────────────────────────────────────────
+  const shifted = new Set<string>();
+  for (const comp of input.components) {
+    for (const pin of wired.get(comp.id) ?? []) if (shiftsLevel(comp.metadataId, pin)) shifted.add(group(`${comp.id}:${pin}`));
+  }
   for (const { board, limit } of limited) {
     for (const pin of wired.get(board.id) ?? []) {
-      if (!isGpio(board, pin)) continue;
+      if (!isGpio(board, pin) || shifted.has(group(`${board.id}:${pin}`))) continue;
       const over = (drives.get(group(`${board.id}:${pin}`)) ?? []).filter((d) => d.volts > limit.volts);
       if (over.length === 0) continue;
       const worst = over.reduce((a, b) => (b.volts > a.volts || (b.volts === a.volts && a.link && !b.link) ? b : a));
@@ -206,21 +249,21 @@ export async function gpioOverVoltages(
         pinName: pin,
         volts: worst.volts,
         message: worst.link
-          ? `${limit.label} ${board.id}'s ${pad} is wired to ${worst.what}: when that pin drives HIGH it puts ${volts(worst.volts)} on ${pad}, above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Put a level shifter or a divider (for example 1 kΩ over 2 kΩ) between them.`
-          : `${limit.label} ${board.id}'s ${pad} is wired to ${worst.what} (${volts(worst.volts)}) — above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Real hardware would likely be damaged; this voltage is not emulated accurately. Use a level shifter or a voltage divider.`,
+          ? `${limit.label} ${board.id}'s ${pad} is wired to ${worst.what}: when that pin drives HIGH it puts ${voltsAgainst(worst.volts, limit.volts)} on ${pad}, above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Put a level shifter or a divider (for example 1 kΩ over 2 kΩ) between them.`
+          : `${limit.label} ${board.id}'s ${pad} is wired to ${worst.what} (${voltsAgainst(worst.volts, limit.volts)}) — above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Real hardware would likely be damaged; this voltage is not emulated accurately. Use a level shifter or a voltage divider.`,
       });
     }
   }
 
   // ── A solve with no pad driven ──────────────────────────────────────────
-  const mixedSupplies = new Set(input.boards.map((b) => b.vcc)).size > 1;
   const lowest = Math.min(...limited.map((x) => x.limit.volts));
   const anyHighSupply = [...drives.values()].some((list) => list.some((d) => !d.link && d.volts > lowest));
-  if (!mixedSupplies && anyHighSupply) {
+  if (anyHighSupply) {
     const quiet: BuildNetlistInput = {
       ...input,
       boards: input.boards.map((b) => ({ ...b, pins: {} })),
       analysis: { kind: 'op' },
+      modulePulls: false,
     };
     let nodeVoltages: Record<string, number> | null = null;
     let pinNetMap: Map<string, string> | null = null;
@@ -232,12 +275,13 @@ export async function gpioOverVoltages(
       nodeVoltages = null;
     }
     if (nodeVoltages && pinNetMap) {
+      const shiftedNets = levelShiftedNets(input.components, pinNetMap);
       for (const { board, limit } of limited) {
         for (const pin of wired.get(board.id) ?? []) {
           const key = `${board.id}:${pin}`;
           if (found.has(key) || !isGpio(board, pin)) continue;
           const net = pinNetMap.get(key);
-          if (net === undefined || net === '0') continue;
+          if (net === undefined || net === '0' || shiftedNets.has(net)) continue;
           const v = nodeVoltages[net];
           if (v === undefined || !Number.isFinite(v) || v <= limit.volts + 0.01) continue;
           const pad = padName(board, pin);
@@ -245,11 +289,54 @@ export async function gpioOverVoltages(
             boardId: board.id,
             pinName: pin,
             volts: v,
-            message: `The circuit holds ${limit.label} ${board.id}'s ${pad} at ${volts(v)} — above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Real hardware would likely be damaged; this voltage is not emulated accurately. Use a level shifter or a voltage divider.`,
+            message: `The circuit holds ${limit.label} ${board.id}'s ${pad} at ${voltsAgainst(v, limit.volts)} — above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Real hardware would likely be damaged; this voltage is not emulated accurately. Use a level shifter or a voltage divider.`,
           });
         }
       }
     }
   }
   return [...found.values()];
+}
+
+/**
+ * The GPIOs a published solve holds above what their pads take, while the
+ * simulation runs (velxio/velxio-prod#261). The check before Run sees the
+ * canvas as it stands; a potentiometer turned up during the run, or a supply
+ * raised, reached the pad unwarned. The run's monitor (parts/runtimeBurnout)
+ * feeds it each solve, as it does pinCurrentFindings. A pad the sketch drives
+ * sits at its own level in that solve, so only what the circuit forces on an
+ * input shows. That solve has the modules' pull-ups, and cannot tell a line
+ * they hold from one a supply does: theirs are left to the check before Run.
+ */
+export function solvedGpioOverVoltages(
+  boards: ReadonlyArray<{ id: string; boardKind: string }>,
+  nodeVoltages: Readonly<Record<string, number>>,
+  pinNetMap: ReadonlyMap<string, string>,
+  components: ReadonlyArray<{ id: string; metadataId: string }> = [],
+): GpioOverVoltage[] {
+  const out: GpioOverVoltage[] = [];
+  const shiftedNets = levelShiftedNets(components, pinNetMap);
+  let pulled: Set<string | undefined> | undefined;
+  for (const b of boards) {
+    const board = { id: b.id, boardKind: b.boardKind, vcc: boardPinGroupFor(b.boardKind).vcc, pins: {} } as Board;
+    const limit = gpioInputLimit(board);
+    if (!limit) continue;
+    const prefix = `${board.id}:`;
+    for (const [key, net] of pinNetMap) {
+      if (!key.startsWith(prefix) || net === '0' || shiftedNets.has(net)) continue;
+      const pin = key.slice(prefix.length);
+      if (!isGpio(board, pin)) continue;
+      const v = nodeVoltages[net];
+      if (v === undefined || !Number.isFinite(v) || v <= limit.volts + 0.01) continue;
+      if ((pulled ??= modulePulledNets(components, pinNetMap)).has(net)) continue;
+      const pad = padName(board, pin);
+      out.push({
+        boardId: board.id,
+        pinName: pin,
+        volts: v,
+        message: `The circuit holds ${limit.label} ${board.id}'s ${pad} at ${voltsAgainst(v, limit.volts)} — above the ${volts(limit.volts)} an ${limit.label} pin takes (${limit.rule}). Real hardware would likely be damaged; this voltage is not emulated accurately. Use a level shifter or a voltage divider.`,
+      });
+    }
+  }
+  return out;
 }
