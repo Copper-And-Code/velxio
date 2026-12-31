@@ -25,16 +25,30 @@ command -v sha256sum >/dev/null || die "sha256sum is needed"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-# A stamp per entry: the SHA-256 it was fetched with.
-STAMPS=$ROOT/prebuilt/.fetched
-mkdir -p "$STAMPS"
+# A record per archive: its SHA-256, then the SHA-256 of each file it put in place.
+RECORDS=$ROOT/prebuilt/.fetched
+mkdir -p "$RECORDS"
+
+# True when what the entry puts in place is there. The files themselves are looked at: another
+# lock, of another branch for instance, may have put its own over them since.
+in_place() {
+    local kind=$1 sha=$2 dest=$3 record=$4
+    case $kind in
+        file) echo "$sha  $ROOT/$dest" | sha256sum -c --status 2>/dev/null ;;
+        tar)
+            [[ -f $record && $(head -1 "$record") == "$sha" && $(wc -l < "$record") -gt 1 ]] &&
+                (cd "$ROOT" && tail -n +2 "$record" | sha256sum -c --status 2>/dev/null)
+            ;;
+        *) return 1 ;;
+    esac
+}
 
 n=0
 while read -r kind url sha dest; do
     [[ -z $kind || $kind == \#* ]] && continue
     n=$((n + 1))
-    stamp=$STAMPS/$(printf '%s' "$dest $(basename "$url")" | sha256sum | cut -c1-16)
-    if [[ $FORCE == 0 && -f $stamp && $(cat "$stamp") == "$sha" ]]; then
+    record=$RECORDS/$(printf '%s' "$dest $(basename "$url")" | sha256sum | cut -c1-16)
+    if [[ $FORCE == 0 ]] && in_place "$kind" "$sha" "$dest" "$record"; then
         echo "ok      $(basename "$url")"
         continue
     fi
@@ -59,6 +73,10 @@ while read -r kind url sha dest; do
                 cp -a "$f" "$ROOT/$dest/.$(basename "$f").new"
                 mv -f "$ROOT/$dest/.$(basename "$f").new" "$ROOT/$dest/$(basename "$f")"
             done
+            # Not COPYING: both QEMU archives have one, and the last one stays.
+            names=$(cd "$top" && find . -type f ! -name COPYING -printf "$dest/%P\n" | sort)
+            (cd "$ROOT" && echo "$sha" && xargs -d '\n' sha256sum <<< "$names") > "$TMP/record"
+            mv -f "$TMP/record" "$record"
             ;;
         file)
             mkdir -p "$(dirname "$ROOT/$dest")"
@@ -66,7 +84,6 @@ while read -r kind url sha dest; do
             ;;
         *) die "unknown kind '$kind' in $LOCK" ;;
     esac
-    echo "$sha" > "$stamp"
     echo "        -> $dest"
 done < "$LOCK"
 
