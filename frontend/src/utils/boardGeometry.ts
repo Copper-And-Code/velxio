@@ -26,21 +26,23 @@ export const BOARD_SIZE: Record<string, { w: number; h: number }> = {
   'arduino-nano': { w: 170, h: 67 }, // 44.9mm  × 17.8mm
   'arduino-mega': { w: 388, h: 192 }, // 102.66mm × 50.80mm
   // Pi Pico physical board is 51mm × 21mm vertical-narrow. The render
-  // uses velxio's <velxio-pi-pico-w>, same Web Component as 'pi-pico-w'
-  // because the Pico and Pico W are pin-compatible. Used to render the
+  // uses velxio's <velxio-pi-pico>, the Pico W's element with the Pico's
+  // picture: the two boards are pin-compatible. Used to render the
   // wokwi-nano-rp2040-connect (168×68) — that was a completely different
   // board with D2-D13 pin labels, so wires in pico examples that
   // referenced GP10/GP18/etc. landed at (0,0). The render now matches
   // the boardKind name.
   'raspberry-pi-pico': { w: 105, h: 264 },
-  // Zero/1/2 render through the Pi-3 element (same 40-pin header art); the
-  // backend picks their QEMU CPU/memory profile from the boardKind.
-  'raspberry-pi-zero': { w: 250, h: 160 },
-  'raspberry-pi-1': { w: 250, h: 160 },
-  'raspberry-pi-2': { w: 250, h: 160 },
-  'raspberry-pi-3': { w: 250, h: 160 }, // RaspberryPi3Element: PI_WIDTH=250 PI_HEIGHT=160
-  'raspberry-pi-4': { w: 330, h: 215 }, // RaspberryPi4Element — real board photo (925×602 @ scale)
-  'raspberry-pi-5': { w: 330, h: 220 }, // RaspberryPi5Element — real board photo (1024×681 @ scale)
+  // The size each Pi is DRAWN at (its wrapper or element). These were all
+  // 250 x 160, the first placeholder element's size, after every Pi got its
+  // own art: the selection outline, the click area and the rotation pivot
+  // then covered only part of the picture.
+  'raspberry-pi-zero': { w: 250, h: 121 }, // RaspberryPiZero: 650 x 314 SVG at 250 px
+  'raspberry-pi-1': { w: 330, h: 216 }, // RaspberryPi1: 884 x 578 SVG at 330 px
+  'raspberry-pi-2': { w: 330, h: 216 }, // RaspberryPi2: 884 x 578 SVG at 330 px
+  'raspberry-pi-3': { w: 320, h: 205 }, // RaspberryPi3: the illustration at 320 x 205
+  'raspberry-pi-4': { w: 330, h: 215 }, // RaspberryPi4Element: real board photo (925x602 at scale)
+  'raspberry-pi-5': { w: 330, h: 219 }, // RaspberryPi5Element: real board photo (1024x681 at scale)
   esp32: { w: 141, h: 265 }, // esp32-devkit-v1: 28.2 × 53 mm
   'esp32-s3': { w: 128, h: 350 }, // esp32-s3-devkitc-1: 25.5 × 70 mm
   'esp32-c3': { w: 127, h: 215 }, // esp32-c3-devkitm-1: 25.4 × 42.9 mm
@@ -56,12 +58,11 @@ export const BOARD_SIZE: Record<string, { w: number; h: number }> = {
   'stm32-blackpill': { w: 103, h: 266 }, // 20.695 × 53.125 mm (wokwi-boards SVG)
   'stm32-bluepill-f103cb': { w: 114, h: 271 }, // reuses Blue Pill SVG
   'stm32-blackpill-f401': { w: 103, h: 266 }, // reuses Black Pill SVG
-  // Inline-rendered boards — sizes match Stm32BoardElement.inlineConfig()
-  // (INLINE_W=158; h = 24 + rows*13 + 16).
-  'stm32-f4-discovery': { w: 158, h: 235 }, // 15 rows per side
-  'stm32-olimex-h405': { w: 158, h: 196 }, // 12 rows per side
-  'stm32-netduino-plus2': { w: 158, h: 196 }, // 12 rows per side
-  'stm32-netduino2': { w: 158, h: 196 }, // 12 rows per side
+  // Drawn for Velxio at 5 px/mm, with the connectors that stick out past the board.
+  'stm32-f4-discovery': { w: 330, h: 507 }, // 66 × 101.4 mm (board 66 × 97, CN1 and the jack)
+  'stm32-olimex-h405': { w: 339, h: 171 }, // 67.818 × 34.29 mm (board 60.96 wide, the USB-B)
+  'stm32-netduino-plus2': { w: 356, h: 267 }, // 71.12 × 53.34 mm (board 68.58 wide, the RJ45)
+  'stm32-netduino2': { w: 356, h: 267 }, // 71.12 × 53.34 mm (board 68.58 wide, the USB, the jack)
   // PCB frame around the 1024x600 LTDC panel at 0.4 scale, 12 header pins on
   // top and 12 at the bottom (Stm32H7Display).
   'stm32h7-core-v13': { w: 470, h: 348 },

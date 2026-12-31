@@ -151,6 +151,21 @@ def _artifact_load(key: str) -> dict | None:
         return None
 
 
+_SIZE_LINE = re.compile(
+    r"^\s*(Sketch uses .*|Global variables use .*|\[velxio\] The WiFi networks? in the code .*)$",
+    re.MULTILINE,
+)
+
+
+def _size_summary(stdout: str) -> list[str]:
+    """The lines that belong to the build rather than the run, as the build
+    printed them: arduino-cli's two size lines ("Sketch uses ..." / "Global
+    variables use ...", which an ESP-IDF build prints too, velxio/velxio-prod#288)
+    and the note that the build swapped the code's network for the emulated
+    one, which does not name it (velxio/velxio-prod#295)."""
+    return [m.group(1).rstrip() for m in _SIZE_LINE.finditer(stdout)]
+
+
 def _artifact_store_sync(key: str, result: dict) -> None:
     """Persist a SUCCESSFUL build. Failures are never cached — a compile error
     is usually the user's half-written code, and they will edit and retry.
@@ -165,8 +180,14 @@ def _artifact_store_sync(key: str, result: dict) -> None:
         ARTIFACT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         # The build log is per-run noise and can be hundreds of KB; a cache hit
         # says so in its place rather than replaying someone else's ninja run.
+        # The size summary is the build's, not the run's: it rides along, so a
+        # cache hit still says how much flash and RAM the sketch takes
+        # (velxio/velxio-prod#256), and which SSID it connects to instead of
+        # the one in the code (velxio/velxio-prod#295).
         slim = dict(result)
-        slim["stdout"] = "[served from the build cache - identical sources]"
+        slim["stdout"] = "\n".join(
+            ["[served from the build cache - identical sources]", *_size_summary(result.get("stdout") or "")]
+        )
         slim["built_at"] = time.time()
         tmp = _artifact_path(key).with_suffix(".tmp")
         tmp.write_text(json.dumps(slim))
@@ -798,14 +819,15 @@ def _for_hardware_build(request: CompileRequest) -> bool:
     hardware, and a board whose firmware is the simulator's shares its job.
     Mirrors _run_compile's choice of compiler.
 
-    An ESP32 built by the ESP-IDF service is taken at its word. Whether its
-    simulator build differs is known only to the build itself (its result
-    says `wifi_rewritten`, and the flash dialog asks for a hardware build
-    only after reading that), so nothing here reads the sources to guess:
-    the answer could disagree with what the compiler then does, and a key
-    that says "the simulator's" over an image built for a board is the one
-    mistake this exists to prevent. Without that service arduino-cli builds
-    the ESP32 and rewrites nothing: one build for both.
+    An ESP32 built by the ESP-IDF service is taken at its word: the board's
+    image differs from the simulator's for every Arduino sketch (the
+    simulator's wrapper sleeps a tick after each loop(), the board's runs it
+    back to back) and, when the result says `wifi_rewritten`, by the WiFi
+    the sketch names too. Nothing here reads the sources to guess: the answer
+    could disagree with what the compiler then does, and a key that says
+    "the simulator's" over an image built for a board is the one mistake this
+    exists to prevent. Without that service arduino-cli builds the ESP32 and
+    changes nothing: one build for both.
     """
     if not request.for_hardware:
         return False
@@ -817,10 +839,10 @@ def _for_hardware_build(request: CompileRequest) -> bool:
 def _holds_wifi_credentials(request: CompileRequest) -> bool:
     """Whether this build's image carries the password of the user's network.
 
-    An ESP32 build for a real board does (the dialog asks for one only when
-    the simulator's build had to replace what the sketch names), and its
-    result is not written to the artifact cache: nobody but the requester
-    has a use for it, and the dialog that asked for it holds it.
+    An ESP32 build for a real board may (the sketch's own network, which the
+    simulator's build replaces), and its result is not written to the
+    artifact cache: nobody but the requester has a use for it, and the
+    dialog that asked for it holds it.
 
     That is the one copy this keeps off the disk for good. The finished job
     stays in memory (COMPILE_JOBS) until it is purged, for the client to
@@ -1075,9 +1097,8 @@ async def _run_compile(
             error=f"Failed to install required core: {core_status.get('core_id')}",
         )
 
-    # AVR / RP2040 / ATTiny path. `board_options` is accepted for API
-    # symmetry but currently ignored — those toolchains don't expose the
-    # ESP32 partition / PSRAM knobs we're surfacing. P2.1f: the manifest scope
+    # AVR / RP2040 / STM32 / ATTiny path. Of these `board_options` says
+    # something to the STM32 alone (its USB). P2.1f: the manifest scope
     # + owner now flow through so arduino-cli reads the content-addressed cache
     # (via a scoped ARDUINO_DIRECTORIES_USER sketchbook) instead of the shared
     # global volume.

@@ -13,6 +13,11 @@
  *   - esp32-c3     → ESP32-C3 DevKitM-1   (127 × 215 px)
  */
 
+import type { OnboardLedVisual } from '../../types/board';
+import { ledVisualColor, lightLedDot } from './ledVisual';
+
+export { ledVisualColor, type OnboardLedVisual };
+
 // Board SVG assets are served from frontend/public/boards/ as static URLs.
 // No Vite import resolution needed — these resolve at runtime against the
 // static asset root.
@@ -404,9 +409,6 @@ export function esp32LedFootprintIds(boardKind: string): string[] {
   return Object.keys(ONBOARD_LED_FOOTPRINTS[boardKind] ?? {});
 }
 
-/** Lit or not for a single-colour LED, the colour for an RGB one. */
-export type OnboardLedVisual = boolean | { r: number; g: number; b: number };
-
 // ─── Board config by variant ──────────────────────────────────────────────────
 
 interface BoardConfig {
@@ -520,22 +522,7 @@ class Esp32Element extends HTMLElement {
     if (!footprints || !this.shadowRoot) return;
     for (const [id, fp] of Object.entries(footprints)) {
       const el = this.shadowRoot.getElementById(`led-${id}`);
-      if (!el) continue;
-      const visual = this._leds[id];
-      const color = ledVisualColor(visual, fp.color);
-      if (!color) {
-        el.style.opacity = '0';
-        continue;
-      }
-      // A white-hot core inside the LED's colour and a halo around the
-      // body: at the zoom people work at (0.5 to 1) the body alone is a few
-      // px and reads as "slightly different grey", the halo is what says
-      // lit. The halo never shrinks below an 8 px body's, so a 0603 (the
-      // SuperMini's, the XIAO's) glows as wide as the DevKit V1's.
-      const glow = Math.max(8, fp.size);
-      el.style.background = `radial-gradient(circle, #ffffff 0%, ${color} 45%, ${color} 100%)`;
-      el.style.boxShadow = `0 0 ${glow}px ${Math.round(glow / 2)}px ${color}`;
-      el.style.opacity = '1';
+      if (el) lightLedDot(el, this._leds[id], fp.size, fp.color);
     }
   }
 
@@ -571,25 +558,6 @@ class Esp32Element extends HTMLElement {
     // the wrapper last set.
     this.applyLeds();
   }
-}
-
-/**
- * The CSS colour a visual lights the LED with, or null for dark. An RGB
- * value is normalised to full brightness: an addressable LED driven at the
- * core's default RGB_BRIGHTNESS (64 of 255) is plainly lit on a bench, and a
- * dot at 25% alpha on the canvas would not be.
- */
-export function ledVisualColor(
-  visual: OnboardLedVisual | undefined,
-  own: string | undefined,
-): string | null {
-  if (visual === undefined || visual === false) return null;
-  if (visual === true) return own ?? '#ffffff';
-  const m = Math.max(visual.r, visual.g, visual.b);
-  if (m <= 0) return null;
-  const k = 255 / m;
-  const c = (v: number) => Math.min(255, Math.round(v * k));
-  return `rgb(${c(visual.r)}, ${c(visual.g)}, ${c(visual.b)})`;
 }
 
 if (!customElements.get('velxio-esp32')) {

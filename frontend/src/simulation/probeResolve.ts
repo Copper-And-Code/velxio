@@ -27,11 +27,12 @@
  */
 
 import type { Wire, WireEndpoint } from '../types/wire';
-import type { BoardInstance } from '../types/board';
+import { isStm32BoardKind, type BoardInstance } from '../types/board';
+import { getBoardPinManager } from '../store/useSimulatorStore';
 import { boardPinToNumber } from '../utils/boardPinMapping';
 import { boardPinGroupFor } from './spice/boardPinGroups';
 import { traceDetailed, type TraceState } from './PinTrace';
-import { ADC_PIN_MAP } from './spice/connectAnalogInputsToMcu';
+import { ADC_PIN_MAP, adcPinsFor } from './spice/connectAnalogInputsToMcu';
 import { analogNetLabel } from '../store/useOscilloscopeStore';
 
 /** The ground net is a constant, and never appears in nodeVoltages. */
@@ -79,6 +80,14 @@ function vccOf(board: BoardInstance): number {
 }
 
 /**
+ * An analog output of the chip (a DAC) drives this pin: its row has the volts
+ * the chip puts out, each at its time, which no solve has.
+ */
+function drivesVolts(board: BoardInstance, pin: number | null): boolean {
+  return pin !== null && getBoardPinManager(board.id)?.getPinVolts(pin) != null;
+}
+
+/**
  * An ADC input carries a voltage, not a logic level.
  *
  * boardPinToNumber happily maps A0 to 14 on an Uno, so without this check a
@@ -87,8 +96,20 @@ function vccOf(board: BoardInstance): number {
  * path emits no digital transitions to sample.
  */
 function isAdcPin(board: BoardInstance, pinName: string): boolean {
+  if (drivesVolts(board, boardPinToNumber(board.boardKind, pinName))) return false;
+  if (isStm32BoardKind(board.boardKind)) return stm32ReadsVoltage(board, boardPinToNumber(board.boardKind, pinName));
   const pins = ADC_PIN_MAP[board.boardKind];
   return !!pins?.some((p) => p.pinName === pinName);
+}
+
+/**
+ * An STM32's ADC pads are the pads of SPI1, USART2 and half the timers too, so
+ * one is a voltage only while the board has it as an input: the sketch says
+ * which, and until it runs the pad is a logic pin, as it always was here.
+ */
+function stm32ReadsVoltage(board: BoardInstance, pin: number | null): boolean {
+  if (pin === null || getBoardPinManager(board.id)?.getPinDirection(pin) !== 0) return false;
+  return !!adcPinsFor(board.boardKind)?.some((p) => boardPinToNumber(board.boardKind, p.pinName) === pin);
 }
 
 /**
@@ -101,9 +122,22 @@ function isAdcPin(board: BoardInstance, pinName: string): boolean {
  * resolved digital (observed live as a "D14" channel that drew nothing).
  */
 function isAdcPinNumber(board: BoardInstance, pin: number): boolean {
+  if (drivesVolts(board, pin)) return false;
+  if (isStm32BoardKind(board.boardKind)) return stm32ReadsVoltage(board, pin);
   const pins = ADC_PIN_MAP[board.boardKind];
   if (!pins) return false;
   return pins.some((p) => boardPinToNumber(board.boardKind, p.pinName) === pin);
+}
+
+/** Whether a wire end is on the very net of a board's pin, through nothing but wires and a breadboard. */
+function onNetOf(ctx: ProbeContext, e: WireEndpoint, board: BoardInstance, pin: number): boolean {
+  const net = ctx.pinNetMap.get(`${e.componentId}:${e.pinName}`);
+  if (net === undefined) return false;
+  for (const [pad, padNet] of ctx.pinNetMap) {
+    if (padNet !== net || !pad.startsWith(`${board.id}:`)) continue;
+    if (boardPinToNumber(board.boardKind, pad.slice(board.id.length + 1)) === pin) return true;
+  }
+  return false;
 }
 
 /** A board pin that is a real, DIGITAL GPIO. Power/ground pins return -1/null,
@@ -164,7 +198,14 @@ export function resolveProbe(wire: Wire, ctx: ProbeContext): ProbeTarget | null 
     if (!board) continue;
     // An ADC input carries a voltage; plotting it as a logic level is both
     // misleading and empty, since the ADC path emits no digital transitions.
-    if (isAdcPinNumber(board, traced.arduinoPin)) continue;
+    // So does an analog output, and past a resistor it is another one: only
+    // the solve has it there.
+    const reads = isAdcPinNumber(board, traced.arduinoPin);
+    if (
+      reads ||
+      (drivesVolts(board, traced.arduinoPin) && !onNetOf(ctx, e, board, traced.arduinoPin))
+    )
+      continue;
     return {
       kind: 'digital',
       boardId: traced.boardId,

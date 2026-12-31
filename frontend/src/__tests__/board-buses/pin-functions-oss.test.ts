@@ -57,7 +57,8 @@ function padNames(kind: BoardKind): string[] {
   let tag: string;
   if (kind === 'arduino-uno' || kind === 'arduino-nano' || kind === 'arduino-mega')
     tag = `wokwi-${kind}`;
-  else if (kind === 'raspberry-pi-pico' || kind === 'pi-pico-w') tag = 'velxio-pi-pico-w';
+  else if (kind === 'raspberry-pi-pico') tag = 'velxio-pi-pico';
+  else if (kind === 'pi-pico-w') tag = 'velxio-pi-pico-w';
   else if (kind === 'attiny85') tag = 'velxio-attiny85';
   else if (kind.startsWith('stm32-')) tag = `velxio-${kind}`;
   else tag = 'velxio-esp32';
@@ -114,8 +115,6 @@ const DEFAULTS_OFF_HEADER: Partial<Record<BoardKind, number[]>> = {
   // Serial1 = 18/19 (USB D-/D+) are not XIAO or SuperMini pads.
   'xiao-esp32-c3': [18, 19],
   'aitewinrobot-esp32c3-supermini': [18, 19],
-  // SS = PB12: velxio draws only part of the Discovery headers.
-  'stm32-f4-discovery': [stm32PinNumber('PB12')],
 };
 
 /**
@@ -130,19 +129,16 @@ const PAD_MAP_GAPS: Partial<Record<BoardKind, number[]>> = {
   'raspberry-pi-3': [0, 1],
   'raspberry-pi-4': [0, 1],
   'raspberry-pi-5': [0, 1],
+  // Really on no header: the USB connector has PA11 and PA12. (The Olimex's
+  // PA15, PB3 and PB4 are pads of its JTAG box, which the board now draws.)
+  'stm32-f4-discovery': [11, 12],
 };
 
 /**
- * Boards velxio draws with part of the real header (Stm32BluePillElement
- * inlineConfig). Their tables keep the whole package, so the pad check only
- * runs one way for them.
+ * Boards whose table is the whole package's, of which the Arduino headers
+ * carry part: the pad check only runs one way for them.
  */
-const PARTIAL_HEADER_KINDS = new Set<BoardKind>([
-  'stm32-f4-discovery',
-  'stm32-olimex-h405',
-  'stm32-netduino-plus2',
-  'stm32-netduino2',
-]);
+const PARTIAL_HEADER_KINDS = new Set<BoardKind>(['stm32-netduino-plus2', 'stm32-netduino2']);
 
 // ── Coverage ─────────────────────────────────────────────────────────────────
 

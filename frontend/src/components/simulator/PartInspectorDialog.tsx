@@ -20,10 +20,13 @@
  * undo, colors and running-state gating.
  */
 
+import { flagProperty, flagPropertyOr } from '../../utils/flagProperty';
+import { ExternalLink } from 'lucide-react';
+import { DropdownSelect } from '../ui/DropdownSelect';
 import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import type { ComponentMetadata } from '../../types/component-metadata';
+import type { ComponentMetadata, PropertyDescriptor } from '../../types/component-metadata';
 import {
   exampleProjects,
   subscribeProExamples,
@@ -41,12 +44,9 @@ import {
 } from '../../store/useSimulatorStore';
 import { sensorProjectFields } from '../../simulation/sensorControlConfig';
 import { SensorProjectFields } from './SensorProjectFields';
-import {
-  isKeyBindable,
-  isModifierKey,
-  normalizeKey,
-  formatKeyLabel,
-} from '../../utils/keyButtonBindings';
+import { isKeyBindable } from '../../utils/keyButtonBindings';
+import { useComponentKeyBinding } from '../../hooks/useComponentKeyBinding';
+import { ComponentKeyBindingField } from './ComponentKeyBindingField';
 import {
   ComponentInfoBody,
   useComponentDoc,
@@ -70,10 +70,18 @@ import { elementValueOf, fieldIsRead, valueFieldOf, readoutOf } from '../../simu
 // dialog file can eventually retire without orphaning them.
 import './ComponentPropertyDialog.css';
 import './PartInspectorDialog.css';
+import { optionLabel, propertyLabel, selectOptions } from './propertyLabels';
+import { savedPartDefaults } from '../../utils/savedPartDefaults';
+
+/** A label that ends in an electrical unit: "RL10 (kΩ)", "DO threshold (V)". */
+const MAGNITUDE_LABEL = /\((?:[pnuµmkM]|Meg)?(?:Ω|ohm|V|A|Hz|F|H)\)$/;
 
 function isEditable(prop: any): boolean {
   if (prop.control === 'select' && prop.options) return true;
   if (prop.control === 'text' || prop.control === 'number') return true;
+  // An on/off field (a relay's integrated diode, a transistor's heatsink) is
+  // a checkbox; it sat among the read-only defaults (velxio/velxio-prod#290).
+  if (prop.control === 'boolean') return true;
   return false;
 }
 
@@ -117,7 +125,7 @@ interface PartInspectorDialogProps {
   componentMetadata: ComponentMetadata;
   componentProperties: Record<string, any>;
   /** Anchor point in VIEWPORT coordinates (both open gestures now agree). */
-  position: { x: number; y: number };
+  position?: { x: number; y: number };
   pinInfo: Array<{ name: string; x: number; y: number; signals?: any[]; description?: string }>;
   onClose: () => void;
   /** Omitted for boards, which do not rotate. */
@@ -199,45 +207,7 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
   useSyncExternalStore(subscribeProExamples, getProExamplesVersion);
   const partExamples = examplesForPart(componentMetadata.id);
 
-  // ── Keyboard binding capture (unchanged from the old dialog) ─────────────
-  const [capturingKey, setCapturingKey] = useState(false);
-  const allComponents = useSimulatorStore((s) => s.components);
-  const boundKey =
-    typeof componentProperties.key === 'string' && componentProperties.key
-      ? componentProperties.key
-      : '';
-  const keyInUseElsewhere =
-    !!boundKey &&
-    allComponents.some(
-      (c) =>
-        c.id !== componentId &&
-        isKeyBindable(c.metadataId) &&
-        typeof c.properties.key === 'string' &&
-        !!c.properties.key &&
-        normalizeKey(c.properties.key) === normalizeKey(boundKey),
-    );
-
-  useEffect(() => setCapturingKey(false), [componentId]);
-
-  useEffect(() => {
-    if (!capturingKey) return;
-    const onCaptureKey = (e: KeyboardEvent) => {
-      // Capture-phase + stopPropagation: the pressed key must not reach the
-      // dialog's Escape-close handler, the canvas delete handler, or the
-      // runtime key->button bridge while we're recording it.
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === 'Escape') {
-        setCapturingKey(false);
-        return;
-      }
-      if (isModifierKey(e.key)) return; // keep waiting for a real key
-      onPropertyChange?.(componentId, 'key', normalizeKey(e.key));
-      setCapturingKey(false);
-    };
-    window.addEventListener('keydown', onCaptureKey, true);
-    return () => window.removeEventListener('keydown', onCaptureKey, true);
-  }, [capturingKey, componentId, onPropertyChange]);
+  const keyBinding = useComponentKeyBinding(componentId, componentProperties.key, onPropertyChange);
 
   // The preview effect must NOT re-run on every parent render, or the element
   // is torn down and remounted and the dialog visibly flickers whenever the
@@ -278,9 +248,10 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
         const made = document.createElement(tag) as PreviewEl;
         // Apply the instance's properties (an LED's color/flip changes both the
         // art and, for flip, the pinInfo itself), then the metadata defaults for
-        // whatever the instance does not carry.
+        // whatever the instance does not carry: a saved part's, not a new one's
+        // (a chip saved before the breakout layout is drawn classic).
         for (const [k, v] of Object.entries({
-          ...metaRef.current.defaultValues,
+          ...savedPartDefaults(metaRef.current),
           ...componentProperties,
         })) {
           try {
@@ -327,6 +298,14 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
 
     let cancelled = false;
     let tries = 0;
+    // The pending retry and frame, so closing the dialog stops them: a retry
+    // that fired after the close called requestAnimationFrame on a page (or a
+    // test environment) that was already gone (2026-12-21).
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let frame = 0;
+    const schedule = () => {
+      if (!cancelled) frame = requestAnimationFrame(measure);
+    };
     const measure = () => {
       if (cancelled) return;
       const w = pel.offsetWidth;
@@ -335,7 +314,10 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
         // Elements render in connectedCallback and settle a tick later —
         // same retry pattern as the canvas PinOverlay (issues #230/#232).
         tries++;
-        setTimeout(() => requestAnimationFrame(measure), tries < 4 ? 16 : 50);
+        retry = setTimeout(() => {
+          retry = undefined;
+          schedule();
+        }, tries < 4 ? 16 : 50);
         return;
       }
       if (w < 2 || h < 2) {
@@ -383,13 +365,15 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
       t.style.top = `${(box - h * s) / 2}px`;
       thumbHost.appendChild(t);
     };
-    requestAnimationFrame(measure);
+    schedule();
 
     // Some parts move their pins at runtime (LED flip, custom chip JSON).
-    const onPinsChange = () => requestAnimationFrame(measure);
+    const onPinsChange = () => schedule();
     pel.addEventListener('pininfo-change', onPinsChange);
     return () => {
       cancelled = true;
+      if (retry !== undefined) clearTimeout(retry);
+      cancelAnimationFrame(frame);
       pel.removeEventListener('pininfo-change', onPinsChange);
       host.textContent = '';
       if (thumbHost) thumbHost.textContent = '';
@@ -410,6 +394,7 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
   // then grew off the bottom of the screen — the user only saw it corrected
   // when some other event happened to re-render and re-measure it.
   useLayoutEffect(() => {
+    if (!position) return;
     const el = dialogRef.current;
     if (!el) return;
     const place = () => {
@@ -534,6 +519,20 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
   const readOnlyProps = componentMetadata.properties.filter(
     (p: any) => !isEditable(p) && !HIDDEN_PROPS.has(p.name) && !sensorProps.has(p.name),
   );
+  // A read-only row shows what THIS part has, and the catalogue default only
+  // when the part sets nothing: a chip named "24C01 EEPROM" read "My Chip".
+  // An empty value is the part's own too (a chip whose name was cleared
+  // prints none, and reads as none). An embedded picture (a data: URL) reads
+  // as its type, not as forty characters of base64.
+  const ownReadOnly = (p: PropertyDescriptor): PropertyDescriptor => {
+    const own = componentProperties[p.name];
+    if (own === undefined || own === null) return p;
+    if (typeof own === 'string' && own.startsWith('data:')) {
+      const end = own.search(/[;,]/);
+      return { ...p, defaultValue: end > 5 ? own.slice(5, end) : 'data' };
+    }
+    return { ...p, defaultValue: own as PropertyDescriptor['defaultValue'] };
+  };
 
   const pinTitle = (name: string, description?: string) => {
     const base = description ? `${name} (${description})` : name;
@@ -545,11 +544,11 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
     <div
       ref={dialogRef}
       className="part-inspector-dialog"
-      style={{
+      style={position ? {
         left: `${dialogPos?.x ?? position.x}px`,
         top: `${dialogPos?.y ?? position.y}px`,
         opacity: dialogPos ? 1 : 0,
-      }}
+      } : undefined}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -708,25 +707,52 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                 </div>
               )}
 
-              {/* Editable properties (select / text / number) */}
+              {/* Editable properties (select / text / number / on-off) */}
               {editableProps.map((prop: any) => {
                 const current = String(componentProperties[prop.name] ?? prop.defaultValue ?? '');
+                const { label, help } = propertyLabel(prop);
+                if (prop.control === 'boolean') {
+                  const boxId = `pid-flag-${componentId}-${prop.name}`;
+                  return (
+                    <div key={prop.name} className="pid-row-group">
+                      <div className="pid-row">
+                        <label className="pid-row-label" htmlFor={boxId} title={help ?? label}>
+                          {label}
+                        </label>
+                        <input
+                          id={boxId}
+                          type="checkbox"
+                          className="pid-checkbox"
+                          checked={flagPropertyOr(componentProperties[prop.name], flagProperty(prop.defaultValue))}
+                          disabled={readOnly}
+                          onChange={(e) => onPropertyChange?.(componentId, prop.name, e.target.checked)}
+                        />
+                      </div>
+                      {help && <div className="pid-row-help">{help}</div>}
+                    </div>
+                  );
+                }
                 if (prop.control === 'select' && prop.options) {
                   return (
-                    <div key={prop.name} className="pid-row">
-                      <label className="pid-row-label">{prop.description || prop.name}</label>
-                      <select
-                        className="pid-select"
-                        value={current}
-                        disabled={readOnly}
-                        onChange={(e) => onPropertyChange?.(componentId, prop.name, e.target.value)}
-                      >
-                        {prop.options.map((opt: string) => (
-                          <option key={opt} value={opt}>
-                            {opt.toUpperCase()}
-                          </option>
-                        ))}
-                      </select>
+                    <div key={prop.name} className="pid-row-group">
+                      <div className="pid-row">
+                        <label className="pid-row-label" title={help ?? label}>
+                          {label}
+                        </label>
+                        <DropdownSelect
+                          className="pid-select"
+                          value={current}
+                          disabled={readOnly}
+                          onValueChange={(value) => onPropertyChange?.(componentId, prop.name, value)}
+                        >
+                          {selectOptions(prop.options, current).map((opt: string) => (
+                            <option key={opt} value={opt}>
+                              {optionLabel(opt)}
+                            </option>
+                          ))}
+                        </DropdownSelect>
+                      </div>
+                      {help && <div className="pid-row-help">{help}</div>}
                     </div>
                   );
                 }
@@ -737,6 +763,11 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                 // frequency) is never flagged: nothing simulates it.
                 const valueField = valueFieldOf(componentMetadata.id, prop.name);
                 const parsedReadout = valueField ? readoutOf(valueField, current) : null;
+                // A number field holding a magnitude takes value notation like
+                // the resistor's ("39k", "4k7"): a number box refused it, so the
+                // NTC module's fixed resistor wanted 39000 (velxio/velxio-prod#289).
+                const takesNotation =
+                  prop.control === 'number' && (!!valueField || MAGNITUDE_LABEL.test(label));
                 const readout =
                   parsedReadout &&
                   !parsedReadout.ok &&
@@ -746,9 +777,11 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                 return (
                   <div key={prop.name} className="pid-row-group">
                     <div className="pid-row">
-                      <label className="pid-row-label">{prop.description || prop.name}</label>
+                      <label className="pid-row-label" title={help ?? label}>
+                        {label}
+                      </label>
                       <input
-                        type={prop.control === 'number' ? 'number' : 'text'}
+                        type={prop.control === 'number' && !takesNotation ? 'number' : 'text'}
                         className={`pid-input${readout && !readout.ok ? ' pid-input--invalid' : ''}`}
                         value={current}
                         disabled={readOnly}
@@ -773,6 +806,7 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                           {readout.fallback}
                         </div>
                       ))}
+                    {help && <div className="pid-row-help">{help}</div>}
                   </div>
                 );
               })}
@@ -866,48 +900,8 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                   );
                 })()}
 
-              {/* Keyboard binding - drive this pushbutton with a keyboard key */}
               {isKeyBindable(componentMetadata.id) && (
-                <div className="pid-keybind">
-                  <div className="pid-row">
-                    <label className="pid-keybind-title">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <rect x="2" y="6" width="20" height="12" rx="2" />
-                        <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
-                      </svg>
-                      {t('editor.componentProps.keyboardKey')}
-                    </label>
-                    <div className="keybind-controls">
-                      <button
-                        type="button"
-                        className={`keybind-chip${capturingKey ? ' keybind-chip--capturing' : ''}${
-                          !boundKey && !capturingKey ? ' keybind-chip--empty' : ''
-                        }`}
-                        onClick={() => setCapturingKey((c) => !c)}
-                      >
-                        {capturingKey
-                          ? t('editor.componentProps.pressAKey')
-                          : boundKey
-                            ? formatKeyLabel(boundKey)
-                            : t('editor.componentProps.assignKey')}
-                      </button>
-                      {boundKey && !capturingKey && (
-                        <button
-                          type="button"
-                          className="keybind-clear"
-                          title={t('editor.componentProps.clearKey')}
-                          onClick={() => onPropertyChange?.(componentId, 'key', '')}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="pid-keybind-help">{t('editor.componentProps.keyboardHint')}</div>
-                  {keyInUseElsewhere && (
-                    <div className="keybind-hint">{t('editor.componentProps.keyInUse')}</div>
-                  )}
-                </div>
+                <ComponentKeyBindingField inspector {...keyBinding} />
               )}
 
               {/* microSD upload panel: the standalone card and any part that
@@ -929,8 +923,8 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                 <div className="pid-defaults">
                   {readOnlyProps.slice(0, 8).map((p) => (
                     <div className="pid-row pid-row--dim" key={p.name}>
-                      <span className="pid-row-label">{p.name}</span>
-                      <span className="pid-row-value">{formatValue(p)}</span>
+                      <span className="pid-row-label">{p.label ?? p.name}</span>
+                      <span className="pid-row-value">{formatValue(ownReadOnly(p))}</span>
                     </div>
                   ))}
                 </div>
@@ -957,21 +951,7 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                         rel="noopener noreferrer"
                         title={ex.description}
                       >
-                        <svg
-                          width="11"
-                          height="11"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                          <polyline points="15 3 21 3 21 9" />
-                          <line x1="10" y1="14" x2="21" y2="3" />
-                        </svg>
+                        <ExternalLink size={11} aria-hidden />
                         <span>{ex.title}</span>
                       </a>
                     ))}
@@ -1035,21 +1015,7 @@ export const PartInspectorDialog: React.FC<PartInspectorDialogProps> = ({
                   trackProductPageClick(componentMetadata.id, doc?.brand, buyHref)
                 }
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                  <polyline points="15 3 21 3 21 9" />
-                  <line x1="10" y1="14" x2="21" y2="3" />
-                </svg>
+                <ExternalLink size={14} aria-hidden />
                 {productLinkKind(buyHref) === 'docs'
                   ? t('editor.inspector.datasheetPage')
                   : t('editor.inspector.productPage')}

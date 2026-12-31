@@ -195,7 +195,8 @@
           "type": "boolean",
           "defaultValue": false,
           "control": "boolean",
-          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air"
+          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air",
+          "label": "Heatsink"
         }
       ],
       "defaultValues": {
@@ -307,7 +308,8 @@
           "type": "boolean",
           "defaultValue": false,
           "control": "boolean",
-          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air"
+          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air",
+          "label": "Heatsink"
         }
       ],
       "defaultValues": {
@@ -345,7 +347,8 @@
           "type": "boolean",
           "defaultValue": false,
           "control": "boolean",
-          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air"
+          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air",
+          "label": "Heatsink"
         }
       ],
       "defaultValues": {
@@ -382,7 +385,8 @@
           "type": "boolean",
           "defaultValue": false,
           "control": "boolean",
-          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air"
+          "description": "Mounted on a heatsink: the power check holds the part to its P_D at a 25 \u00b0C case instead of what it sheds in free air",
+          "label": "Heatsink"
         }
       ],
       "defaultValues": {
@@ -1126,6 +1130,29 @@
       ]
     },
     {
+      "id": "74hc595",
+      "tagName": "velxio-74hc595",
+      "name": "74HC595 Shift Register",
+      "category": "logic",
+      "description": "8-bit serial-in, parallel-out shift register with output latches (SN74HC595), for driving 8 LEDs or a 7-segment display from 3 pins. shiftOut() or SPI clocks bits in on SHCP with the data on DS; a rising edge on STCP copies them to Q0-Q7. Q7S is the serial out: wire it to the next chip's DS to chain several. OE high turns Q0-Q7 off (wire it to GND to keep them on); MR low clears the register (wire it to VCC). Power from VCC and GND.",
+      "properties": [],
+      "defaultValues": {},
+      "pinCount": 16,
+      "tags": [
+        "74hc595",
+        "595",
+        "shift register",
+        "serial to parallel",
+        "sipo",
+        "output expander",
+        "shiftout",
+        "ic",
+        "74hc",
+        "dip16",
+        "logic"
+      ]
+    },
+    {
       "id": "opto-4n25",
       "tagName": "velxio-opto-4n25",
       "name": "4N25 (Optocoupler)",
@@ -1176,21 +1203,24 @@
             "12",
             "24"
           ],
-          "description": "Nominal coil voltage (V). Contacts pull in at 75% of it"
+          "description": "Nominal coil voltage (V). Contacts pull in at 75% of it",
+          "label": "Coil voltage (V)"
         },
         {
           "name": "coil_resistance",
           "type": "number",
           "defaultValue": 70,
           "control": "text",
-          "description": "Coil resistance (\u03a9). Sets the coil current (coil voltage / R)"
+          "description": "Coil resistance (\u03a9). Sets the coil current (coil voltage / R)",
+          "label": "Coil resistance (\u03a9)"
         },
         {
           "name": "include_flyback",
           "type": "boolean",
           "defaultValue": true,
           "control": "boolean",
-          "description": "Integrated flyback diode across coil"
+          "description": "Integrated flyback diode across the coil",
+          "label": "Flyback diode"
         }
       ],
       "defaultValues": {
@@ -1254,28 +1284,32 @@
             "dc",
             "ac"
           ],
-          "description": "DC for fixed rails, AC for sine waveform output"
+          "description": "DC for fixed rails, AC for sine waveform output",
+          "label": "Mode"
         },
         {
           "name": "voltage",
           "type": "number",
           "defaultValue": 5,
           "control": "text",
-          "description": "Output voltage in V (DC mode) or peak amplitude (AC mode)"
+          "description": "Output voltage in V (DC mode) or peak amplitude (AC mode)",
+          "label": "Voltage (V)"
         },
         {
           "name": "frequency",
           "type": "number",
           "defaultValue": 50,
           "control": "text",
-          "description": "Frequency in Hz (AC mode only)"
+          "description": "AC mode only",
+          "label": "Frequency (Hz)"
         },
         {
           "name": "currentLimit",
           "type": "number",
           "defaultValue": 1,
           "control": "text",
-          "description": "Current limit in A. Below it the supply holds its voltage; at it the supply holds the current and its voltage drops. The circuit check reports a load at the limit."
+          "description": "Current limit in A. Below it the supply holds its voltage; at it the supply holds the current and its voltage drops. The circuit check reports a load at the limit.",
+          "label": "Current limit (A)"
         }
       ],
       "defaultValues": {
@@ -1313,28 +1347,33 @@
             "sine",
             "square",
             "dc"
-          ]
+          ],
+          "label": "Waveform",
+          "description": "The output shape: Sine, Square, or DC (the offset alone)"
         },
         {
           "name": "frequency",
           "type": "number",
           "defaultValue": 1000,
           "control": "text",
-          "description": "Frequency in Hz (ignored for DC)"
+          "description": "Ignored for DC",
+          "label": "Frequency (Hz)"
         },
         {
           "name": "amplitude",
           "type": "number",
           "defaultValue": 1,
           "control": "text",
-          "description": "Peak amplitude in V (ignored for DC)"
+          "description": "Peak amplitude, from the offset to a peak. Ignored for DC",
+          "label": "Amplitude (V)"
         },
         {
           "name": "offset",
           "type": "number",
           "defaultValue": 0,
           "control": "text",
-          "description": "DC offset in V"
+          "description": "The level the wave swings around; the whole output for DC",
+          "label": "Offset (V)"
         }
       ],
       "defaultValues": {
@@ -1424,7 +1463,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1464,7 +1505,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1504,7 +1547,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1544,7 +1589,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1584,7 +1631,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1624,7 +1673,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1664,7 +1715,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1704,7 +1757,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1744,7 +1799,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1784,7 +1841,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -1824,7 +1883,9 @@
             "0.5",
             "1",
             "2",
-            "5"
+            "5",
+            "10",
+            "25"
           ],
           "description": "Power rating (W)"
         }
@@ -2026,7 +2087,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "10u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2044,7 +2106,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2070,7 +2134,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "1u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2088,7 +2153,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2115,7 +2182,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "10u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2133,7 +2201,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2160,7 +2230,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "47u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2178,7 +2249,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2205,7 +2278,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "100u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2223,7 +2297,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2250,7 +2326,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "470u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2268,7 +2345,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2295,7 +2374,8 @@
           "name": "value",
           "type": "string",
           "defaultValue": "1000u",
-          "control": "text"
+          "control": "text",
+          "label": "Value"
         },
         {
           "name": "voltage",
@@ -2313,7 +2393,9 @@
             "200",
             "400"
           ],
-          "defaultValue": "25"
+          "defaultValue": "25",
+          "label": "Voltage rating (V)",
+          "description": "The highest voltage the capacitor is rated for; the circuit check warns above it"
         }
       ],
       "defaultValues": {
@@ -2715,7 +2797,8 @@
             "0x76",
             "0x77"
           ],
-          "description": "I2C address. On the real board SDO picks it: 0x76 with SDO to GND, 0x77 with SDO to VDDIO. Give a second BMP280 on the bus the other one."
+          "description": "I2C address. On the real board SDO picks it: 0x76 with SDO to GND, 0x77 with SDO to VDDIO. Give a second BMP280 on the bus the other one.",
+          "label": "I2C address"
         }
       ],
       "defaultValues": {
@@ -2745,7 +2828,8 @@
           "type": "string",
           "defaultValue": "0x27",
           "control": "text",
-          "description": "I2C address of the PCF8574 backpack (typical: 0x27 or 0x3F)"
+          "description": "I2C address of the PCF8574 backpack (typical: 0x27 or 0x3F)",
+          "label": "I2C address"
         },
         {
           "name": "background",
@@ -2756,14 +2840,16 @@
             "green",
             "blue"
           ],
-          "description": "LCD panel colour"
+          "description": "LCD panel color",
+          "label": "Panel color"
         },
         {
           "name": "color",
           "type": "string",
           "defaultValue": "black",
           "control": "text",
-          "description": "Pixel colour"
+          "description": "Pixel color",
+          "label": "Pixel color"
         }
       ],
       "defaultValues": {
@@ -2797,7 +2883,8 @@
           "type": "string",
           "defaultValue": "0x27",
           "control": "text",
-          "description": "I2C address of the PCF8574 backpack"
+          "description": "I2C address of the PCF8574 backpack",
+          "label": "I2C address"
         }
       ],
       "defaultValues": {
@@ -2899,7 +2986,8 @@
           "type": "number",
           "defaultValue": 25,
           "control": "number",
-          "description": "On-chip temperature sensor (\u00b0C), readable at registers 0x11/0x12"
+          "description": "On-chip temperature sensor (\u00b0C), readable at registers 0x11/0x12",
+          "label": "Temperature (\u00b0C)"
         }
       ],
       "defaultValues": {
@@ -2988,6 +3076,42 @@
         "solder"
       ],
       "thumbnail": "<svg width=\"64\" height=\"64\" xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"64\" height=\"64\" fill=\"#1a2332\" rx=\"4\"/><path d=\"M8 32 H56 M32 32 V56\" stroke=\"#4caf50\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"32\" cy=\"32\" r=\"7\" fill=\"#4caf50\" stroke=\"#0b3d2e\" stroke-width=\"1.5\"/></svg>"
+    },
+    {
+      "id": "tp4056",
+      "tagName": "velxio-tp4056",
+      "name": "TP4056 LiPo Charger",
+      "category": "analog",
+      "description": "TP4056 single-cell Li-ion/LiPo charger module with protection (4.2 V, CC/CV). 5 V goes on IN+/IN−, the cell on B+/B−, and the load on OUT+/OUT−, which runs from the cell when there is no input. chargeCurrent is what R3 sets on the real board (1.2 kΩ is 1 A).",
+      "properties": [
+        {
+          "name": "chargeCurrent",
+          "type": "string",
+          "defaultValue": "1",
+          "control": "select",
+          "description": "Charge current (A)",
+          "options": [
+            "0.1",
+            "0.2",
+            "0.5",
+            "1"
+          ]
+        }
+      ],
+      "defaultValues": {
+        "chargeCurrent": "1"
+      },
+      "pinCount": 6,
+      "tags": [
+        "tp4056",
+        "03962a",
+        "charger",
+        "lipo",
+        "cc-cv",
+        "power",
+        "analog"
+      ],
+      "thumbnail": "<svg width=\"64\" height=\"64\" xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"64\" height=\"64\" fill=\"#1a2332\" rx=\"4\"/><rect x=\"5\" y=\"15\" width=\"54\" height=\"34\" rx=\"1.5\" fill=\"#1552a0\" stroke=\"#0c3266\"/><rect x=\"3\" y=\"24.5\" width=\"13\" height=\"15\" rx=\"1.2\" fill=\"#d5d9dd\" stroke=\"#767c84\" stroke-width=\".6\"/><g fill=\"#cfd3d8\"><rect x=\"20\" y=\"17\" width=\"6\" height=\"3\"/><rect x=\"28\" y=\"17\" width=\"6\" height=\"3\"/><path d=\"M21.5 24.5h1.4v16h-1.4zM24.4 24.5h1.4v16h-1.4zM27.3 24.5h1.4v16h-1.4zM30.2 24.5h1.4v16h-1.4z\"/></g><rect x=\"20.5\" y=\"27\" width=\"12\" height=\"11\" fill=\"#15181e\"/><rect x=\"42\" y=\"21\" width=\"7\" height=\"5\" fill=\"#15181e\"/><rect x=\"42.5\" y=\"30\" width=\"6\" height=\"12\" fill=\"#15181e\"/><rect x=\"36\" y=\"28\" width=\"2.6\" height=\"5\" fill=\"#b08a5c\"/><g fill=\"#dfe2e5\"><rect x=\"6\" y=\"16.5\" width=\"4\" height=\"4\"/><rect x=\"6\" y=\"43.5\" width=\"4\" height=\"4\"/><rect x=\"54\" y=\"16.5\" width=\"4\" height=\"4\"/><rect x=\"54\" y=\"23\" width=\"4\" height=\"4\"/><rect x=\"54\" y=\"37\" width=\"4\" height=\"4\"/><rect x=\"54\" y=\"43.5\" width=\"4\" height=\"4\"/></g></svg>"
     }
   ],
   "led": {
@@ -3002,7 +3126,8 @@
           "orange",
           "white",
           "purple"
-        ]
+        ],
+        "label": "Color"
       }
     }
   },
@@ -3046,9 +3171,15 @@
           "0.5",
           "1",
           "2",
-          "5"
+          "5",
+          "10",
+          "25"
         ],
-        "description": "Power rating (W)"
+        "description": "Power rating (W)",
+        "label": "Power rating (W)"
+      },
+      "value": {
+        "label": "Value"
       }
     },
     "defaultValues": {
@@ -3149,7 +3280,8 @@
         "type": "string",
         "defaultValue": "",
         "control": "text",
-        "description": "Leave empty to hear every IR emitter. Set a name to hear only emitters carrying the same one."
+        "description": "Leave empty to hear every IR emitter. Set a name to hear only emitters carrying the same one.",
+        "label": "Channel"
       }
     },
     "defaultValues": {
@@ -3184,7 +3316,8 @@
         "type": "string",
         "defaultValue": "",
         "control": "text",
-        "description": "Leave empty to transmit into the room. Set a name to reach only receivers carrying the same one."
+        "description": "Leave empty to transmit into the room. Set a name to reach only receivers carrying the same one.",
+        "label": "Channel"
       }
     },
     "defaultValues": {
@@ -3200,7 +3333,8 @@
         "defaultValue": 15,
         "control": "number",
         "min": 0.1,
-        "description": "LDR resistance at 10 lux, kOhm (GL5528: 10-20; Wokwi default: 50)"
+        "description": "LDR resistance at 10 lux, kOhm (GL5528: 10-20; Wokwi default: 50)",
+        "label": "RL10 (k\u03a9)"
       },
       "gamma": {
         "name": "gamma",
@@ -3208,7 +3342,8 @@
         "defaultValue": 0.6,
         "control": "number",
         "min": 0.1,
-        "description": "LDR slope: log(R) per log(lux) (GL5528: 0.6; Wokwi default: 0.7)"
+        "description": "LDR slope: log(R) per log(lux) (GL5528: 0.6; Wokwi default: 0.7)",
+        "label": "Gamma"
       },
       "threshold": {
         "name": "threshold",
@@ -3216,7 +3351,8 @@
         "defaultValue": 2.5,
         "control": "number",
         "min": 0,
-        "description": "Digital output threshold, V: DO is HIGH while AO is above it, in the dark (Wokwi default: 2.5)"
+        "description": "Digital output threshold, V: DO is HIGH while AO is above it, in the dark (Wokwi default: 2.5)",
+        "label": "DO threshold (V)"
       }
     },
     "defaultValues": {
@@ -3234,7 +3370,8 @@
         "defaultValue": 10000,
         "control": "number",
         "min": 1,
-        "description": "NTC resistance at 25 \u00b0C, ohm"
+        "description": "NTC resistance at 25 \u00b0C, ohm",
+        "label": "R0 (\u03a9)"
       },
       "beta": {
         "name": "beta",
@@ -3242,7 +3379,8 @@
         "defaultValue": 3950,
         "control": "number",
         "min": 1,
-        "description": "NTC beta constant, K (3950 is the common 10k module)"
+        "description": "NTC beta constant, K (3950 is the common 10k module)",
+        "label": "Beta (K)"
       },
       "pullup": {
         "name": "pullup",
@@ -3250,7 +3388,8 @@
         "defaultValue": 10000,
         "control": "number",
         "min": 1,
-        "description": "The module's fixed resistor from VCC to OUT, ohm"
+        "description": "The module's fixed resistor from VCC to OUT, ohm",
+        "label": "Fixed resistor (\u03a9)"
       }
     },
     "defaultValues": {
@@ -3272,11 +3411,38 @@
           "cathode",
           "anode"
         ],
-        "description": "Which end of the three LEDs COM is. auto reads the wiring: COM on a supply rail is a common anode, anywhere else (ground) a common cathode."
+        "description": "Which end of the three LEDs COM is. Cathode: COM goes to ground and a color lights while its pin is HIGH. Anode: COM goes to the supply and a color lights while its pin is LOW. Auto reads the wiring: COM on a supply rail is a common anode, anywhere else (ground) a common cathode.",
+        "label": "Common pin"
       }
     },
     "defaultValues": {
       "common": "auto"
+    }
+  },
+  "7segment": {
+    "properties": {
+      "common": {
+        "name": "common",
+        "type": "string",
+        "defaultValue": "cathode",
+        "control": "select",
+        "options": [
+          "cathode",
+          "anode"
+        ],
+        "description": "Which end of the segment LEDs the common pins are. Cathode: a segment lights while its pin is HIGH. Anode: the common pins go to the supply and a segment lights while its pin is LOW, as a 74LS47 or a pin that sinks it drives one.",
+        "label": "Common pin"
+      }
+    },
+    "defaultValues": {
+      "common": "cathode"
+    }
+  },
+  "pushbutton": {
+    "properties": {
+      "pressed": {
+        "label": "Pressed"
+      }
     }
   }
 }

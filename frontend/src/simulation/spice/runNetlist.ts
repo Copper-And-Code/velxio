@@ -50,13 +50,25 @@ async function getAdapter(): Promise<SolverPort> {
   return singleton;
 }
 
+/**
+ * Start the solver this module runs on before the first netlist needs it: in
+ * the browser a worker with ngspice's WASM (24 MB) to fetch and compile,
+ * which is most of the first Run check's time (velxio/velxio-prod#283). A
+ * failure here is the first runNetlist's to report.
+ */
+export function prewarmRunNetlist(): Promise<void> {
+  return getAdapter()
+    .then((adapter) => adapter.init())
+    .catch(() => {});
+}
+
 function detectAnalysis(netlist: string):
   | { kind: 'op' }
   | { kind: 'tran'; step: string; stop: string; start?: string }
   | { kind: 'ac'; sweep: 'dec' | 'oct' | 'lin'; points: number; fstart: number; fstop: number } {
   for (const line of netlist.split('\n')) {
     const trimmed = line.trim().toLowerCase();
-    if (trimmed.startsWith('.op')) return { kind: 'op' };
+    if (/^\.op\b(?!t)/.test(trimmed)) return { kind: 'op' };
     if (trimmed.startsWith('.tran ')) {
       const parts = trimmed.split(/\s+/);
       // `.tran tstep tstop [tstart]`: a deck that settles first stores from tstart.

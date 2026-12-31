@@ -137,6 +137,32 @@ export interface BleStatus {
   status: string; // 'initialized' | 'advertising'
 }
 
+/** A board's files in a language it is not in now. */
+export interface ShelvedFiles {
+  files: Array<{ name: string; content: string }>;
+  /** Its empty folders, when it had any. */
+  folders?: string[];
+}
+export type WaitingFiles = Partial<Record<LanguageMode, ShelvedFiles>>;
+
+/** What a saved project says waits for a board, read as data nobody checked:
+ *  undefined unless it names a language and holds files. */
+export function readWaitingFiles(value: unknown): WaitingFiles | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const out: WaitingFiles = {};
+  for (const mode of ['arduino', 'micropython', 'espidf'] as const) {
+    const shelf = (value as Record<string, unknown>)[mode] as Partial<ShelvedFiles> | undefined;
+    if (!shelf || !Array.isArray(shelf.files)) continue;
+    const files = shelf.files
+      .filter((f) => f && typeof f.name === 'string' && typeof f.content === 'string')
+      .map((f) => ({ name: f.name, content: f.content }));
+    if (files.length === 0) continue;
+    const folders = Array.isArray(shelf.folders) ? shelf.folders.filter((d) => typeof d === 'string') : [];
+    out[mode] = folders.length ? { files, folders } : { files };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export interface BoardInstance {
   id: string; // unique in canvas, e.g. 'arduino-uno', 'raspberry-pi-3'
   /** Optional user-given display name. Falls back to the kind label when
@@ -209,6 +235,13 @@ export interface BoardInstance {
   serialMonitorOpen: boolean;
   activeFileGroupId: string;
   languageMode: LanguageMode; // 'arduino' (default), 'micropython' or 'espidf'
+  /**
+   * The files this board had in a language it left, when they held work, by
+   * that language. They come back when the board returns to it, and they are
+   * saved with the project (utils/boardlessSketch.ts, changeLanguageFiles;
+   * velxio/velxio-prod#664). Absent on a board that never changed language.
+   */
+  otherLanguages?: WaitingFiles;
   hasWifi?: boolean; // set by compiler — true when sketch uses WiFi
   /**
    * ESP32: `compiledProgram` had its WiFi credentials rewritten for the
@@ -225,7 +258,7 @@ export interface BoardInstance {
   // canvas context menu. Undefined for AVR / RP2040 / Pi3 and for
   // pre-feature saved projects (compiler falls back to defaults).
   // Types live in `./boardOptions` to avoid a circular import.
-  boardOptions?: import('./boardOptions').ESP32BoardOptions;
+  boardOptions?: import('./boardOptions').BoardOptions;
   spiffsFiles?: import('./boardOptions').SpiffsFile[];
   /** User uploads for a board's BUILT-IN microSD slot (a ProBoardDef with
    *  builtInSd, e.g. the XIAO ESP32S3 Sense). Same shape the
@@ -350,7 +383,7 @@ export const BOARD_KIND_FQBN: Record<BoardKind, string | null> = {
   'stm32-f4-discovery': 'STMicroelectronics:stm32:Disco:pnum=DISCO_F407VG',
   'stm32-olimex-h405': 'STMicroelectronics:stm32:GenF4:pnum=GENERIC_F405RGTX',
   'stm32-netduino-plus2': 'STMicroelectronics:stm32:GenF4:pnum=GENERIC_F405RGTX',
-  'stm32-netduino2': 'STMicroelectronics:stm32:GenF2:pnum=GENERIC_F205RGTX',
+  'stm32-netduino2': 'STMicroelectronics:stm32:GenF2:pnum=GENERIC_F205RFTX',
   // MicroPython only: the firmware is prebuilt, nothing is compiled.
   'stm32h7-core-v13': null,
   'esp32-4848s040': null,
@@ -408,9 +441,10 @@ export type OnboardLed =
 
 /**
  * What the canvas tells a board element to draw for one LED: lit or not for
- * a single-colour LED, the colour for an RGB one (all zero = off).
+ * a single-colour LED, the share of the time it is lit (above 0, below 1) for
+ * one on PWM, the colour for an RGB one (all zero = off).
  */
-export type OnboardLedVisual = boolean | { r: number; g: number; b: number };
+export type OnboardLedVisual = boolean | number | { r: number; g: number; b: number };
 /** The visuals of one board's LEDs, keyed by OnboardLed.id. */
 export type BoardLedVisuals = Record<string, OnboardLedVisual>;
 
@@ -428,10 +462,9 @@ export const BOARD_ONBOARD_LEDS: Record<BoardKind, readonly OnboardLed[]> = {
   'arduino-nano': [{ id: 'led', kind: 'gpio', pin: 13, activeLow: false }],
   'arduino-mega': [{ id: 'led', kind: 'gpio', pin: 13, activeLow: false }],
   // GP25 on the Pico. The Pico W's LED hangs off the CYW43's own GPIO, not
-  // the RP2040's, so this row is only right for the plain Pico; both keep
-  // the pin the canvas has always watched, and the Pico element draws no LED
-  // yet, so nothing is visible either way. When it learns to, the W needs
-  // its own path.
+  // the RP2040's, so this row is only right for the plain Pico, whose element
+  // draws it. The W keeps the pin the canvas has always watched and shows
+  // nothing: lighting its LED needs a path of its own.
   'raspberry-pi-pico': [{ id: 'led', kind: 'gpio', pin: 25, activeLow: false }],
   'pi-pico-w': [{ id: 'led', kind: 'gpio', pin: 25, activeLow: false }],
   // A Pi's ACT LED is driven by the kernel's LED class, not by the user's
@@ -489,17 +522,29 @@ export const BOARD_ONBOARD_LEDS: Record<BoardKind, readonly OnboardLed[]> = {
   // an RGB LED on that pin instead, so an Arduino LED_BUILTIN write becomes
   // a WS2812 stream there; sketches for this board write GPIO8 directly.
   'aitewinrobot-esp32c3-supermini': [{ id: 'led', kind: 'gpio', pin: 8, activeLow: true }],
-  // The STM32 kinds light their LED from the Stm32Bridge in the store, with
-  // their own pin and polarity table (STM32_LED). Not repeated here so the
-  // two paths can never drive one LED against each other.
-  'stm32-bluepill': NO_ONBOARD_LED,
-  'stm32-blackpill': NO_ONBOARD_LED,
-  'stm32-bluepill-f103cb': NO_ONBOARD_LED,
-  'stm32-blackpill-f401': NO_ONBOARD_LED,
-  'stm32-f4-discovery': NO_ONBOARD_LED,
-  'stm32-olimex-h405': NO_ONBOARD_LED,
-  'stm32-netduino-plus2': NO_ONBOARD_LED,
-  'stm32-netduino2': NO_ONBOARD_LED,
+  // The STM32 kinds number their pins port * 16 + pin (Stm32Bridge). Blue and
+  // Black Pill: PC13 sinks the LED from 3V3, so LOW lights it.
+  'stm32-bluepill': [{ id: 'led', kind: 'gpio', pin: 45, activeLow: true }],
+  'stm32-blackpill': [{ id: 'led', kind: 'gpio', pin: 45, activeLow: true }],
+  'stm32-bluepill-f103cb': [{ id: 'led', kind: 'gpio', pin: 45, activeLow: true }],
+  'stm32-blackpill-f401': [{ id: 'led', kind: 'gpio', pin: 45, activeLow: true }],
+  // UM1472 6.3: LD4 green PD12, LD3 orange PD13, LD5 red PD14, LD6 blue PD15,
+  // each lit by a high level. They are the four channels of TIM4.
+  'stm32-f4-discovery': [
+    { id: 'ld4', kind: 'gpio', pin: 60, activeLow: false },
+    { id: 'ld3', kind: 'gpio', pin: 61, activeLow: false },
+    { id: 'ld5', kind: 'gpio', pin: 62, activeLow: false },
+    { id: 'ld6', kind: 'gpio', pin: 63, activeLow: false },
+    // Beside the user USB connector (UM1472 figure 15): LD7 follows VBUS,
+    // which is PA9, and LD8 the over-current line of its switch, PD5.
+    { id: 'ld7', kind: 'gpio', pin: 9, activeLow: false },
+    { id: 'ld8', kind: 'gpio', pin: 53, activeLow: true },
+  ],
+  // STAT hangs from 3V3 through R4 to PC12 (Olimex schematic): LOW lights it.
+  'stm32-olimex-h405': [{ id: 'led', kind: 'gpio', pin: 44, activeLow: true }],
+  // The blue LED on PA10 (MicroPython NETDUINO_PLUS_2: LED on = pin high).
+  'stm32-netduino-plus2': [{ id: 'led', kind: 'gpio', pin: 10, activeLow: false }],
+  'stm32-netduino2': [{ id: 'led', kind: 'gpio', pin: 10, activeLow: false }],
   // Its LEDs (PB0 red, PB1 green) are GPIO events of the Renode bridge.
   'stm32h7-core-v13': NO_ONBOARD_LED,
   'esp32-4848s040': NO_ONBOARD_LED,
@@ -510,15 +555,16 @@ export const BOARD_ONBOARD_LEDS: Record<BoardKind, readonly OnboardLed[]> = {
 };
 
 /**
- * The on-board LEDs of a kind. A kind this file does not know (an overlay
- * board, or a string from a project file) has none here; the overlay's
- * boards light their own elements.
+ * The on-board LEDs of a kind. An overlay board declares its own
+ * (ProBoardDef.onboardLeds), since this table is keyed by the union and can
+ * never name it; any other kind this file does not know (a string from a
+ * project file) has none.
  */
 export function onboardLedsFor(kind: string): readonly OnboardLed[] {
   // hasOwnProperty, not `in`: see isKnownBoardKind.
   return Object.prototype.hasOwnProperty.call(BOARD_ONBOARD_LEDS, kind)
     ? BOARD_ONBOARD_LEDS[kind as BoardKind]
-    : NO_ONBOARD_LED;
+    : (getProBoard(kind)?.onboardLeds ?? NO_ONBOARD_LED);
 }
 
 /**

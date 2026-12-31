@@ -75,6 +75,8 @@ const MINIMAL_FIXTURES: Record<string, Fixture> = {
   'reg-7905': { pins: ['VIN', 'GND', 'VOUT'], topology: { VIN: 'vcc', GND: 'gnd', VOUT: 'load' } },
   'reg-lm317': { pins: ['VIN', 'ADJ', 'VOUT'], topology: { VIN: 'vcc', ADJ: 'gnd', VOUT: 'load' } },
   'battery-9v': { pins: ['+', '−'] },
+  // TP4056 charger: cell on B+/B-, load on OUT+; the charger needs an input rail.
+  'tp4056': { pins: ['IN+', 'IN-', 'B+', 'B-', 'OUT+', 'OUT-'], topology: { 'IN+': 'vcc', 'IN-': 'gnd', 'B+': 'bat', 'B-': 'gnd', 'OUT+': 'load', 'OUT-': 'gnd' } },
   'battery-aa': { pins: ['+', '−'] },
   'battery-coin-cell': { pins: ['+', '−'] },
   // Signal generator drives SIG via a V-source; load it to GND, don't short it.
@@ -99,6 +101,8 @@ const MINIMAL_FIXTURES: Record<string, Fixture> = {
   // SPDT: pin 2 is the common wiper; at value=1 it shorts to pin 3, so pin 3
   // must be wired or the mapper emits no card.
   'slide-switch': { pins: ['1', '2', '3'], properties: { value: 1 } },
+  // Switch 1 of the eight, closed: one contact between 1a and 1b.
+  'dip-switch-8': { pins: ['1a', '1b'], properties: { values: [1, 0, 0, 0, 0, 0, 0, 0] } },
   'slide-potentiometer': {
     pins: ['VCC', 'SIG', 'GND'],
     properties: { value: '10k', position: 50 },

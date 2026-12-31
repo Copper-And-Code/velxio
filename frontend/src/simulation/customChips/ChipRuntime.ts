@@ -9,15 +9,18 @@
 import type { PinManager } from '../PinManager';
 import { SPIDevice } from './SPIBus';
 import { attachI2cTarget, attachSpiDevice, attachUartEndpoint } from '../buses';
+import type { BusKind } from '../buses/pinFunctions';
 import type { BusHandle, GuestClock, I2cTarget, SpiMode, UartHandle } from '../buses/types';
 import { WasiShim, type SimNanosFn, type WriteStdoutFn } from './WasiShim';
+import { chipDriveChanged } from './chipDriveWatch';
 import { setChipPinDrive } from './chipPinDrives';
 import { isSyntheticChipPin, isSyntheticNetPin } from './syntheticPins';
 import { requestElectricalResolve } from '../spice/electricalResolveHook';
 import { chipBusEnabled } from './chipNets';
 import { setBusDrive, setBoardPinDrive, setBoardPinPull, clearBusDriversForChip } from './busNets';
+import { dropPadVolts, holdPadVolts } from './chipPadVolts';
 import { modeToDrive, Strength, HIGHZ_DRIVE } from './busLogic';
-import { logicRailVolts, onSolve, padNet, padVolts } from './padVolts';
+import { chipSupplyVolts, onSolve, padNet, padVolts } from './padVolts';
 
 function readCString(memory: WebAssembly.Memory, ptr: number): string {
   const u8 = new Uint8Array(memory.buffer);
@@ -100,6 +103,12 @@ function readSpiConfig(memory: WebAssembly.Memory, ptr: number): SpiConfig {
   };
 }
 
+/** vx_rom_read's destination is not inside the chip's memory: the sentence
+ *  both hosts give (wasm_chip_runtime.py _rom_read). */
+export function romReadOutsideMemory(bytes: number, dst: number): string {
+  return `vx_rom_read: the destination (${bytes} bytes at 0x${dst.toString(16)}) is outside the chip's memory`;
+}
+
 interface PinEntry {
   name: string;
   mode: number;
@@ -111,6 +120,12 @@ interface PinEntry {
    *  vx_uart_attach, the SDA/SCL of a vx_i2c_attach): the pin's mode is not
    *  a level on the wire, the bus's protocol is. See _busOwnsPin. */
   busOwned?: boolean;
+  /** The voltage the last vx_pin_dac_write put on the pad's net (a synthetic
+   *  pad, not a bus net) or on the board's pad it is wired to. It holds there
+   *  until vx_pin_write or vx_pin_set_mode takes the pad back; a solve that
+   *  re-publishes the chip's outputs leaves it (_syncSpiceDrive), and so does
+   *  one that has the board's pad without the chip (chipPadVolts). */
+  dacVolts?: number;
 }
 
 interface AttrEntry {
@@ -235,6 +250,18 @@ export interface ChipInstanceOptions {
    * off board pins (see _boardDrive). A pad wired to no board pin ignores it.
    */
   pulls?: Record<string, 'up' | 'down'> | null;
+  /**
+   * The pins on another board than the one `pinManager` is of, by chip pin
+   * name. Their key in `wires` is the chip's own, on a line of the bus fabric
+   * (buses/boardLines): it is driven, let go of and pulled as a pin of the
+   * board is, and the line takes that to the other board.
+   */
+  farPins?: ReadonlySet<string> | null;
+  /**
+   * The canvas pads a bus attach named, which that bus carries from here on, or
+   * (null) one that the chip drives as a plain level again.
+   */
+  onBusPads?: ((pads: readonly string[], bus: BusKind | null) => void) | null;
   /** User-editable attributes — keyed by name. */
   attrs?: Map<string, number>;
   /** String attribute values (vx_attr_register_string), from chip.json. */
@@ -260,6 +287,14 @@ export interface ChipInstanceOptions {
   simNanos?: SimNanosFn;
   /** Callback for chip log/printf output (defaults to console.log). */
   log?: WriteStdoutFn;
+  /**
+   * An error in one of the chip's callbacks: a timer, a pin watch, an I2C,
+   * UART or SPI callback that trapped (an out-of-bounds access, a division
+   * by zero, `unreachable`). `where` names the kind (timer, pin_watch, i2c,
+   * uart_rx, uart_write_done, spi_done, spi_exchange, set_key). The chip goes on as before; this
+   * only says so, where the worker sends a chip_error (velxio-prod #506).
+   */
+  onError?: ((where: string, error: unknown) => void) | null;
   /** Optional display dimensions from chip.json's `display` field. */
   display?: { width: number; height: number } | null;
   /** Optional external ROM bytes (vx_rom_size / vx_rom_read).
@@ -276,12 +311,37 @@ export interface ChipInstanceOptions {
   componentId?: string;
 }
 
-/** Logic-high a chip output asserts when nothing says what its supply is:
- *  no supply pad wired and no rail solved yet. */
-const CHIP_OUTPUT_VCC = 5;
+/** Why a module without chip_setup cannot start: the same sentence the compile
+ *  gives (backend chip_module_check.py NO_CHIP_SETUP). */
+export const NO_CHIP_SETUP =
+  'The chip has no chip_setup function, so the simulator cannot start it. ' +
+  'A Velxio chip defines void chip_setup(void); a chip written for Wokwi includes ' +
+  'wokwi-api.h and defines void chip_init(void). In C++ the function goes inside ' +
+  'extern "C" { }.';
 
-/** The pads a chip is powered from; a CMOS output swings to this level. */
-const SUPPLY_PADS = ['VCC', 'VDD'];
+/** The encoding of every string between the runtime and a chip. */
+const UTF8 = new TextEncoder();
+
+/**
+ * The chip's C stack pointer: the mutable i32 global the app's compile exports
+ * from every chip as `__stack_pointer` (chip_compile.py,
+ * -Wl,--export=__stack_pointer). Null for a module that does not export one,
+ * such as a chip compiled before or a built-in model.
+ */
+function stackPointerOf(exports: Record<string, unknown> | null): WebAssembly.Global | null {
+  const g = exports?.__stack_pointer;
+  if (!(g instanceof WebAssembly.Global)) return null;
+  try {
+    const v: unknown = g.value;
+    // An i32 reads as an integer, an i64 as a BigInt.
+    if (typeof v !== 'number' || !Number.isInteger(v)) return null;
+    // A global that is not mutable throws here.
+    g.value = v;
+    return g;
+  } catch {
+    return null;
+  }
+}
 
 export class ChipInstance {
   static MODE_INPUT = 0;
@@ -297,9 +357,12 @@ export class ChipInstance {
   private wires: Map<string, number>;
   private unwired: ReadonlySet<string>;
   private pulls: Record<string, 'up' | 'down'>;
+  private farPins: ReadonlySet<string>;
+  private onBusPads: ((pads: readonly string[], bus: BusKind | null) => void) | null;
   private attrs: Map<string, number>;
   private strAttrs: Map<string, string>;
   private liveAttrs: ((name: string) => number | string | undefined) | null;
+  private onError: ((where: string, error: unknown) => void) | null;
   private display: { width: number; height: number } | null;
   private componentId: string;
 
@@ -307,6 +370,8 @@ export class ChipInstance {
   instance: WebAssembly.Instance | null = null;
   exports: any = null;
   disposed = false;
+  /** The chip's C stack pointer (stackPointerOf), null without one. */
+  private _stack: WebAssembly.Global | null = null;
 
   private pins: PinEntry[] = [];
   private attrHandles: AttrEntry[] = [];
@@ -396,6 +461,7 @@ export class ChipInstance {
     inst._checkImports(opts.wasm, importObject);
     inst.instance = new WebAssembly.Instance(opts.wasm, importObject);
     inst.exports = inst.instance.exports;
+    inst._stack = stackPointerOf(inst.exports);
     inst.module = opts.wasm;
     return inst;
   }
@@ -409,9 +475,12 @@ export class ChipInstance {
     this.wires = opts.wires ?? new Map();
     this.unwired = opts.unwired ?? new Set();
     this.pulls = opts.pulls ?? {};
+    this.farPins = opts.farPins ?? new Set();
+    this.onBusPads = opts.onBusPads ?? null;
     this.attrs = opts.attrs ?? new Map();
     this.strAttrs = opts.strAttrs ?? new Map();
     this.liveAttrs = opts.liveAttrs ?? null;
+    this.onError = opts.onError ?? null;
     this.display = opts.display ?? null;
     this._romBytes = opts.romBytes ?? new Uint8Array(0);
     // Copy: the chip owns its blob from here on, and the same copy rule holds
@@ -461,6 +530,7 @@ export class ChipInstance {
     this._checkImports(module, importObject);
     this.instance = await WebAssembly.instantiate(module, importObject);
     this.exports = this.instance.exports;
+    this._stack = stackPointerOf(this.exports);
     this.module = module;
   }
 
@@ -475,23 +545,33 @@ export class ChipInstance {
       }
     }
     if (missing.length) {
+      // A module compiled before the compile checked its imports
+      // (chip_module_check.py): compiling it again names the call in its
+      // source that needs each one.
       throw new Error(
-        `Chip WASM imports missing in host:\n  - ${missing.join('\n  - ')}\n` +
-          `Extend WasiShim or ChipRuntime to provide them.`,
+        `The chip needs ${missing.length === 1 ? 'a function' : 'functions'} the simulator does not provide ` +
+          `(${missing.join(', ')}). Compile the chip again: the compile log says what in its source to change.`,
       );
     }
   }
 
   start(): void {
     if (!this.exports?.chip_setup) {
-      throw new Error('Chip WASM does not export chip_setup');
+      // The sentence the compile gives (chip_module_check.py NO_CHIP_SETUP).
+      throw new Error(NO_CHIP_SETUP);
     }
     // The module's resistors are on the board before the chip runs a line of
     // setup, as they are on a powered PCB.
     this._applyModulePulls();
     this.inSetup = true;
+    const mark = this._stackMark();
     try {
       this.exports.chip_setup();
+    } catch (e) {
+      // As for a callback (_callbackFailed): the timers setup started yet
+      // still fire on a guest clock.
+      this._putStackBack(mark);
+      throw e;
     } finally {
       this.inSetup = false;
     }
@@ -618,6 +698,35 @@ export class ChipInstance {
     });
   }
 
+  /** Where the chip's C stack stands, read just before a call into the chip,
+   *  for `_putStackBack` if the call fails. Null with no stack pointer. */
+  private _stackMark(): number | null {
+    return this._stack ? (this._stack.value as number) : null;
+  }
+
+  /**
+   * A call into the chip failed: put its C stack back where the call found it.
+   * A trap unwinds the chip's wasm frames but not the C stack they took, so
+   * the stack pointer stays where the failure was. Left there, every failure
+   * would lower it a little more, until the chip's stack ran into its own
+   * data, some 4000 failures later (velxio-prod #511).
+   */
+  private _putStackBack(mark: number | null): void {
+    if (mark !== null && this._stack) this._stack.value = mark;
+  }
+
+  /** A chip callback threw: the host puts the chip's C stack back
+   *  (`mark`, from _stackMark before the call) and goes on, and onError
+   *  hears of it. */
+  private _callbackFailed(where: string, e: unknown, mark: number | null): void {
+    this._putStackBack(mark);
+    try {
+      this.onError?.(where, e);
+    } catch {
+      /* the listener's own error is not the chip's */
+    }
+  }
+
   private _fireTimer(t: TimerEntry): void {
     const table = this.exports?.__indirect_function_table as WebAssembly.Table | undefined;
     const fn = table?.get(t.cbIdx) as ((ud: number) => void) | null;
@@ -625,10 +734,11 @@ export class ChipInstance {
     // The deadline is the callback's "now" on a guest clock only: a host
     // that ticks the chip itself answers its own instant there, as before.
     this._timerNow = this.clock ? t.nextFire : prev;
+    const mark = this._stackMark();
     try {
       if (fn) fn(t.userData);
-    } catch {
-      /* swallow chip errors */
+    } catch (e) {
+      this._callbackFailed('timer', e, mark);
     } finally {
       this._timerNow = prev;
     }
@@ -659,6 +769,7 @@ export class ChipInstance {
     // Stop driving any bus nets this chip contributed to, then re-resolve them
     // so a removed chip releases the bus (its drivers no longer count).
     if (this.componentId) clearBusDriversForChip(this.pinManager, this.componentId);
+    for (const p of this.pins) this._endDac(p);
     this._unwatchSupply?.();
     this._unwatchSupply = null;
     this.disposed = true;
@@ -684,7 +795,7 @@ export class ChipInstance {
       vx_attr_read:     (handle: number) => this._attr_read(handle),
       vx_attr_register_string: (namePtr: number, defaultPtr: number) =>
         this._attr_register_string(namePtr, defaultPtr),
-      vx_attr_string_len:  (handle: number) => this._attr_string_value(handle).length,
+      vx_attr_string_len:  (handle: number) => this._attr_string_len(handle),
       vx_attr_string_read: (handle: number, bufPtr: number, cap: number) =>
         this._attr_string_read(handle, bufPtr, cap),
 
@@ -729,13 +840,26 @@ export class ChipInstance {
     };
   }
 
+  /**
+   * vx_rom_read(offset, dst, len): copies min(len, size - offset) bytes of the
+   * ROM to dst and leaves the rest of dst alone. With no ROM, an offset at or
+   * past its end, or a len of 0 it does nothing, and dst is not looked at. A
+   * destination the chip's memory does not hold fails the call, which fails
+   * the chip's start when it comes from chip_setup.
+   */
   private _rom_read(offset: number, dstPtr: number, len: number): void {
-    if (!this.memory || this._romBytes.length === 0) return;
-    const max = this._romBytes.length;
-    if (offset >= max) return;
-    const end = Math.min(offset + len, max);
-    const dst = new Uint8Array(this.memory.buffer, dstPtr, end - offset);
-    dst.set(this._romBytes.subarray(offset, end));
+    // velxio-chip.h declares the three uint32_t, and an i32 arrives here
+    // signed: from 2^31 up they are negative until `>>> 0`. An offset of
+    // 0xFFFFFFFE used to copy the ROM's last 2 bytes, and a len of
+    // 0xFFFFFFFF threw a RangeError instead of copying the ROM.
+    offset >>>= 0;
+    dstPtr >>>= 0;
+    len >>>= 0;
+    const rom = this._romBytes;
+    if (!this.memory || offset >= rom.length || len === 0) return;
+    const n = Math.min(len, rom.length - offset);
+    if (dstPtr + n > this.memory.buffer.byteLength) throw new Error(romReadOutsideMemory(n, dstPtr));
+    new Uint8Array(this.memory.buffer, dstPtr, n).set(rom.subarray(offset, offset + n));
   }
 
   // ── Named blobs ──────────────────────────────────────────────────────────
@@ -825,10 +949,15 @@ export class ChipInstance {
     );
   }
 
-  /** True if this pin is wired to a pin of the board (a numbered GPIO), as
-   *  opposed to a chip-only net or to nothing. */
+  /** True if this pin is wired to a pin of a board (a numbered GPIO of this
+   *  one, or a line to another: farPins), as opposed to a chip-only net or to
+   *  nothing. */
   private _isBoardPin(p: PinEntry): boolean {
-    return p.arduinoPin != null && p.arduinoPin >= 0 && !isSyntheticChipPin(p.arduinoPin);
+    return (
+      p.arduinoPin != null &&
+      p.arduinoPin >= 0 &&
+      (!isSyntheticChipPin(p.arduinoPin) || this.farPins.has(p.name))
+    );
   }
 
   /**
@@ -851,6 +980,7 @@ export class ChipInstance {
    */
   private _boardDrive(p: PinEntry): void {
     if (p.arduinoPin == null) return;
+    if (p.busOwned) this.onBusPads?.([this._padOf(p)], null);
     p.busOwned = false;
     const name = p.name;
     const drive = modeToDrive(p.mode, p.value);
@@ -875,7 +1005,7 @@ export class ChipInstance {
     for (const [name, pull] of Object.entries(this.pulls)) {
       if (pull !== 'up' && pull !== 'down') continue;
       const pin = this.wires.get(name);
-      if (pin == null || pin < 0 || isSyntheticChipPin(pin)) continue;
+      if (pin == null || pin < 0 || (isSyntheticChipPin(pin) && !this.farPins.has(name))) continue;
       setBoardPinPull(
         this.pinManager,
         pin,
@@ -912,23 +1042,47 @@ export class ChipInstance {
     p.busOwned = true;
   }
 
+  /** A bus attach named these pins: the registry has them on their board's bus,
+   *  whichever board that is, and a digital line would bring every edge of them
+   *  a second time. A select on another board comes from its bus too
+   *  (_mirrorSelect). */
+  private _busTakes(bus: BusKind, ...handles: number[]): void {
+    const pads = handles.flatMap((h) => this._busPad(h) ?? []);
+    if (pads.length > 0) this.onBusPads?.(pads, bus);
+  }
+
   private _syncSpiceDrive(p: PinEntry): void {
     // A bus net is served by the digital driver-strength path; emitting a SPICE
     // chip source per chip on the same net would create false analog contention.
     if (this._isBusPin(p)) return;
     if (!this.componentId || !p.name) return;
     if (p.arduinoPin == null || !isSyntheticChipPin(p.arduinoPin)) return;
+    // A DAC level holds the pad until vx_pin_write or vx_pin_set_mode takes
+    // it back. The solve that re-publishes the outputs (_watchSupply) used to
+    // drop it here as soon as any pin of the chip was an OUTPUT_LOW/HIGH.
+    if (p.dacVolts !== undefined) {
+      if (setChipPinDrive(this.componentId, p.name, p.dacVolts)) this._driveChanged(p.name);
+      return;
+    }
+    if (this.farPins.has(p.name)) {
+      // Its level is on the line, as that of a pin of this board is on the
+      // board's: the netlist has no source for either.
+      if (setChipPinDrive(this.componentId, p.name, null)) requestElectricalResolve();
+      return;
+    }
     const isOutput =
       p.mode === ChipInstance.MODE_OUTPUT_LOW || p.mode === ChipInstance.MODE_OUTPUT_HIGH;
+    const supply = isOutput ? this._supplyVolts() : 0;
     const changed = isOutput
-      ? setChipPinDrive(
-          this.componentId,
-          p.name,
-          this.pinManager.getPinState(p.arduinoPin) ? this._supplyVolts() : 0,
-        )
+      ? setChipPinDrive(this.componentId, p.name, this.pinManager.getPinState(p.arduinoPin) ? supply : 0, supply)
       : setChipPinDrive(this.componentId, p.name, null);
     if (isOutput) this._watchSupply();
-    if (changed) requestElectricalResolve();
+    if (changed) this._driveChanged(p.name);
+  }
+
+  private _driveChanged(pin: string): void {
+    chipDriveChanged(this.componentId, pin);
+    requestElectricalResolve();
   }
 
   /**
@@ -938,19 +1092,7 @@ export class ChipInstance {
    * voltage when it is wired, else the board's logic rail, else 5 V.
    */
   private _supplyVolts(): number {
-    // Rounded to 10 mV: a solved supply comes back as 3.3000000000000003 one
-    // solve and 3.2999835 the next, and setChipPinDrive compares exactly, so
-    // an unrounded level would count as a change after every solve and the
-    // re-publish below would ask for solves without end.
-    const q = (v: number) => Math.round(v * 100) / 100;
-    if (this.componentId) {
-      for (const pad of SUPPLY_PADS) {
-        const v = padVolts(this.componentId, pad);
-        if (v !== null && v > 0.5) return q(v);
-      }
-    }
-    const rail = logicRailVolts();
-    return rail !== null && rail > 0.5 ? q(rail) : CHIP_OUTPUT_VCC;
+    return chipSupplyVolts(this.componentId);
   }
 
   /**
@@ -968,6 +1110,13 @@ export class ChipInstance {
   }
 
   private _unwatchSupply: (() => void) | null = null;
+
+  /** The pads the chip has registered, by the name each has on the canvas, and whether it is an output now. */
+  padModes(): Array<{ pad: string; output: boolean }> {
+    return this.pins
+      .filter((p) => p.name)
+      .map((p) => ({ pad: this._padOf(p), output: modeToDrive(p.mode, p.value).strength === Strength.STRONG }));
+  }
 
   private _pin_register(namePtr: number, mode: number): number {
     const name = readCString(this.memory!, namePtr);
@@ -996,14 +1145,28 @@ export class ChipInstance {
 
   private _pin_read(handle: number): number {
     const p = this.pins[handle];
-    if (!p || p.arduinoPin == null) return 0;
+    if (!p) return 0;
+    // A pin with no wire is a net with one member, resolved by the rule every
+    // net is (modeToDrive): an output reads its own last level, a pulled
+    // input its pull, and a floating input low. It used to read 0 whatever
+    // the mode, so a chip that leaves an enable or reset pin to its pull-up
+    // (a Wokwi chip's RST or ENA "left open") saw it asserted. The worker's
+    // runtime answers the same (wasm_chip_runtime.py pin_level).
+    if (p.arduinoPin == null) {
+      const own = modeToDrive(p.mode, p.value);
+      return own.strength === Strength.HIGHZ ? 0 : own.value;
+    }
     return this.pinManager.getPinState(p.arduinoPin) ? 1 : 0;
   }
 
   private _pin_write(handle: number, value: number): void {
     const p = this.pins[handle];
-    if (!p || p.arduinoPin == null) return;
+    if (!p) return;
+    // Kept on a pin with no wire too: the chip reads its own level back.
     p.value = value !== 0 ? 1 : 0;
+    // A digital write takes the pad back from a DAC level.
+    this._endDac(p);
+    if (p.arduinoPin == null) return;
     if (this._isBusPin(p)) {
       this._busDrive(p);
     } else if (this._isBoardPin(p)) {
@@ -1055,15 +1218,37 @@ export class ChipInstance {
   private _pin_dac_write(handle: number, voltage: number): void {
     const p = this.pins[handle];
     if (!p || p.arduinoPin == null) return;
+    // NaN or an infinity is no voltage: it drives nothing, as in the worker.
+    // NaN used to reach the netlist as `DC NaN` and ask for a solve on every
+    // write.
+    if (!Number.isFinite(voltage)) return;
     this.pinManager.setAnalogVoltage(p.arduinoPin, voltage);
     // Electrical mode: the DAC level drives the pin's net at its REAL voltage
-    // (the digital _syncSpiceDrive path only knows rail-or-ground).
+    // (the digital _syncSpiceDrive path only knows rail-or-ground), and holds
+    // it until a digital write or a mode change (dacVolts).
     if (this.componentId && p.name && isSyntheticChipPin(p.arduinoPin) && !this._isBusPin(p)) {
-      if (setChipPinDrive(this.componentId, p.name, voltage)) requestElectricalResolve();
+      p.dacVolts = voltage;
+      if (setChipPinDrive(this.componentId, p.name, voltage)) this._driveChanged(p.name);
+    } else if (this._isBoardPin(p) && (!this.drivesWires || this.drivesWires())) {
+      // On a board's pad the solve has no card for the chip: held until the
+      // same two calls, over what a solve without the chip says of the pad.
+      p.dacVolts = voltage;
+      holdPadVolts(this.pinManager, p.arduinoPin, `${this.componentId}::${p.name}`, voltage);
     }
     // Board ADC path: nothing subscribes to PinManager's analog listeners in
     // production, so the part host forwards this into setAdcVoltage.
     this._onDacWrite?.(p.name, voltage);
+  }
+
+  /** The pad is no longer at the voltage of the last vx_pin_dac_write. */
+  private _endDac(p: PinEntry): void {
+    if (p.dacVolts === undefined) return;
+    p.dacVolts = undefined;
+    // On a key of the chip's own the source in the netlist held it (_syncSpiceDrive).
+    if (p.arduinoPin == null || p.arduinoPin < 0 || isSyntheticChipPin(p.arduinoPin)) return;
+    dropPadVolts(this.pinManager, p.arduinoPin, `${this.componentId}::${p.name}`);
+    // What the circuit gives the pad without the chip comes with the next solve.
+    requestElectricalResolve();
   }
 
   /** Report a PWM duty on the pin's net. Deliberately NOT a drive: the duty
@@ -1098,10 +1283,30 @@ export class ChipInstance {
     this.attrs.set(name, value);
   }
 
+  /**
+   * The default each numeric attribute was registered with
+   * (vx_attr_register(name, default)), by name: what the chip starts from
+   * when neither the project nor chip.json gives the attribute a value, which
+   * is where a chip ported from Wokwi keeps its defaults (attr_init in C).
+   * Empty before start(). String attributes are left out; an attribute
+   * registered twice keeps its first default, the one vx_attr_read falls
+   * back to through the first handle.
+   */
+  attrDefaults(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const a of this.attrHandles) {
+      if (a.stringDefault !== undefined || a.name in out) continue;
+      out[a.name] = a.default;
+    }
+    return out;
+  }
+
   private _pin_set_mode(handle: number, mode: number): void {
     const p = this.pins[handle];
     if (!p) return;
     p.mode = mode;
+    // A mode change takes the pad back from a DAC level.
+    this._endDac(p);
     // OUTPUT_LOW/HIGH carry an initial level; plain OUTPUT keeps the last value.
     if (mode === ChipInstance.MODE_OUTPUT_LOW) p.value = 0;
     if (mode === ChipInstance.MODE_OUTPUT_HIGH) p.value = 1;
@@ -1147,7 +1352,8 @@ export class ChipInstance {
           fn = table.get(cbIdx) as ((ud: number, pin: number, value: number) => void) | null;
         }
         if (fn) {
-          try { fn(userData, handle, newState); } catch { /* swallow */ }
+          const mark = this._stackMark();
+          try { fn(userData, handle, newState); } catch (e) { this._callbackFailed('pin_watch', e, mark); }
         }
         this.wasi.flush();
       }
@@ -1200,9 +1406,17 @@ export class ChipInstance {
     return this.strAttrs.get(a.name) ?? a.stringDefault;
   }
 
+  /** In UTF-8 bytes, what vx_attr_string_read writes and the worker counts:
+   *  a chip sizes its buffer as the length + 1. The JS string's length
+   *  counted UTF-16 units, so "°C" (3 bytes) said 2 and the chip lost the C
+   *  (velxio-prod #495). */
+  private _attr_string_len(handle: number): number {
+    return UTF8.encode(this._attr_string_value(handle)).length;
+  }
+
   private _attr_string_read(handle: number, bufPtr: number, cap: number): number {
     if (!this.memory || cap <= 0) return 0;
-    const bytes = new TextEncoder().encode(this._attr_string_value(handle));
+    const bytes = UTF8.encode(this._attr_string_value(handle));
     const n = Math.min(bytes.length, cap - 1 >= 0 ? cap - 1 : 0);
     const dst = new Uint8Array(this.memory.buffer, bufPtr, cap);
     dst.set(bytes.subarray(0, n));
@@ -1227,12 +1441,14 @@ export class ChipInstance {
     const cfg = readI2CConfig(this.memory!, cfgPtr);
     this._busOwnsPin(cfg.sda);
     this._busOwnsPin(cfg.scl);
+    this._busTakes('i2c', cfg.sda, cfg.scl);
     const callFn = (idx: number, ...args: any[]) => {
       const table = this.exports?.__indirect_function_table as WebAssembly.Table | undefined;
       if (!table) return 0;
       const fn = table.get(idx) as ((...a: any[]) => any) | null;
       if (!fn) return 0;
-      try { return fn(...args); } catch { return 0; }
+      const mark = this._stackMark();
+      try { return fn(...args); } catch (e) { this._callbackFailed('i2c', e, mark); return 0; }
     };
 
     /* Which phase of a transaction the chip has been told about. A chip is
@@ -1404,6 +1620,7 @@ export class ChipInstance {
   private _uart_attach(cfgPtr: number): number {
     const cfg = readUartConfig(this.memory!, cfgPtr);
     this._busOwnsPin(cfg.tx);
+    this._busTakes('uart', cfg.rx, cfg.tx);
     const handle = this.uarts.length;
     const entry: UartEntry = { cfg, bus: null };
     this.uarts.push(entry);
@@ -1455,7 +1672,8 @@ export class ChipInstance {
       const table = this.exports?.__indirect_function_table as WebAssembly.Table | undefined;
       const fn = table?.get(u.cfg.on_tx_done) as ((ud: number) => void) | null;
       if (fn) {
-        try { fn(u.cfg.user_data); } catch { /* swallow */ }
+        const mark = this._stackMark();
+        try { fn(u.cfg.user_data); } catch (e) { this._callbackFailed('uart_write_done', e, mark); }
       }
     }
     this.wasi.flush();
@@ -1469,7 +1687,8 @@ export class ChipInstance {
     const table = this.exports?.__indirect_function_table as WebAssembly.Table | undefined;
     const fn = table?.get(u.cfg.on_rx_byte) as ((ud: number, byte: number) => void) | null;
     if (fn) {
-      try { fn(u.cfg.user_data, byte & 0xff); } catch { /* swallow */ }
+      const mark = this._stackMark();
+      try { fn(u.cfg.user_data, byte & 0xff); } catch (e) { this._callbackFailed('uart_rx', e, mark); }
     }
     this.wasi.flush();
   }
@@ -1570,6 +1789,7 @@ export class ChipInstance {
   private _spi_attach(cfgPtr: number): number {
     const cfg = readSpiConfig(this.memory!, cfgPtr);
     this._busOwnsPin(cfg.miso);
+    this._busTakes('spi', cfg.sck, cfg.mosi, cfg.miso, cfg.cs);
     const handle = this.spiDevices.length;
     // The completion is handed THIS handle's buffer pointer. It used to be an
     // instance-wide field, so the last vx_spi_start of any handle decided what
@@ -1581,7 +1801,8 @@ export class ChipInstance {
         const table = this.exports?.__indirect_function_table as WebAssembly.Table | undefined;
         const fn = table?.get(cfg.on_done) as ((ud: number, buf: number, c: number) => void) | null;
         if (fn) {
-          try { fn(cfg.user_data, bufPtr, count); } catch { /* swallow */ }
+          const mark = this._stackMark();
+          try { fn(cfg.user_data, bufPtr, count); } catch (e) { this._callbackFailed('spi_done', e, mark); }
         }
         this.wasi.flush();
       },
@@ -1606,18 +1827,15 @@ export class ChipInstance {
    */
   private _joinSpiBus(entry: SpiEntry, handle: number): BusHandle | null {
     const { cfg } = entry;
-    const pinName = (h: number): string | undefined => {
-      const p = h >= 0 ? this.pins[h] : undefined;
-      return p && p.name ? p.name : undefined;
-    };
-    const sck = pinName(cfg.sck);
+    const sck = this._busPad(cfg.sck);
     if (!this.componentId || !sck) return null;
-    const drivesMiso = pinName(cfg.miso) !== undefined;
+    const miso = this._busPad(cfg.miso);
+    const drivesMiso = miso !== undefined;
     return attachSpiDevice(
       {
         owner: `${this.componentId}:spi${handle}`,
         componentId: this.componentId,
-        pins: { sck, mosi: pinName(cfg.mosi), miso: pinName(cfg.miso), cs: pinName(cfg.cs) },
+        pins: { sck, mosi: this._busPad(cfg.mosi), miso, cs: this._busPad(cfg.cs) },
         // The mode the chip was written for, and the order it shifts in: the
         // ABI has no bit-order field (velxio-chip.h: a chip exchanges bytes
         // MSB first, the way every part datasheet the gallery models does), so
@@ -1701,10 +1919,12 @@ export class ChipInstance {
     const fn = table?.get(idx) as ((ud: number, b: number) => number) | null;
     if (!fn) return undefined;
     let miso = 0xff;
+    const mark = this._stackMark();
     try {
       miso = fn(entry.cfg.user_data, mosi & 0xff) & 0xff;
-    } catch {
-      /* a chip that traps leaves the line at its idle level */
+    } catch (e) {
+      // A chip that traps leaves the line at its idle level.
+      this._callbackFailed('spi_exchange', e, mark);
     }
     this.wasi.flush();
     return miso;
@@ -1798,10 +2018,11 @@ export class ChipInstance {
   /** Push a key state into the chip's key table. `offset` is the chip-specific
    *  matrix offset; `down` is press/release. No-op if the chip has no keyboard. */
   setKey(offset: number, down: boolean): void {
+    const mark = this._stackMark();
     try {
       this.exports?.set_key?.(offset, down ? 1 : 0);
-    } catch {
-      /* swallow chip errors */
+    } catch (e) {
+      this._callbackFailed('set_key', e, mark);
     }
   }
 

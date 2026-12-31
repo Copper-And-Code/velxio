@@ -179,9 +179,33 @@ If the user drops two of your chips on the canvas, they each get their own
 }
 ```
 
-Empty strings in `pins` skip a slot (so your DIP layout matches a real chip).
+Pins given as names are laid out in two columns: the first half (the larger
+half for an odd count) down the left side, the rest down the right side,
+**both top to bottom**, so write the right column as you read it on the chip,
+top pin first. An empty string keeps its row empty, so the footprint can match
+a real chip's. A pin given with `x` and `y` goes exactly there.
 `attributes` show up as sliders/inputs in the chip's properties dialog.
 `display` enables the framebuffer API.
+
+> **Chips written for Wokwi.** Wokwi numbers a chip's pins counter-clockwise,
+> like a DIP: its right column runs bottom to top. The same `pins` list draws
+> that column top to bottom here, so the right-hand pins of a Wokwi chip appear
+> in the reverse order. The pins, their names and the wiring are the same.
+
+### How a chip is drawn
+
+A chip is drawn in one of two layouts, its `layout` property (**Layout** in
+the chip's inspector):
+
+| Layout | Drawn as | Who gets it |
+|---|---|---|
+| `breakout` | A green board with gold pads 0.1 in (2.54 mm) apart, the pitch of the boards' headers; pin 1's pad is square, the pin names sit beside the pads and the chip's name in the middle. | Every chip placed now, and the chips of an imported Wokwi project. |
+| `classic` | The larger layout chips were drawn with before: 20 px between pins, castellated pads on the board's edge. | A chip saved without a `layout`, so the wires laid to it stay where they were. |
+
+Switching a chip's layout moves its pins, and the wires follow them. A chip
+with a face image (`chip.png`, `chip.jpg` or `chip.svg`) keeps every pin where
+the layout puts it; the image covers the body and the printed name gives way
+to it.
 
 ---
 
@@ -206,6 +230,55 @@ covering every protocol the runtime supports:
 
 Each is fully explained in
 [`wiki/custom-chips-examples.md`](./wiki/custom-chips-examples.md).
+
+---
+
+## A catalog part on a chip model
+
+A part of the catalog can run a chip model too, under its own id and with its
+own element: `registerChipBackedPart(metadataId, spec)` in
+[`simulation/parts/CustomChipPart.ts`](../frontend/src/simulation/parts/CustomChipPart.ts)
+puts it on the same host as a custom chip. It runs in the tab on every board,
+the QEMU ESP32 and STM32 boards included, where a custom chip goes to the
+board's worker instead: a pin a chip writes in a worker reaches only the
+board's GPIOs and the other chips in that worker, never the canvas, so an LED
+or a 7-segment on a chip-backed part's output would never move there. A part
+may set `hostInWorker: true` to run in the worker like a custom chip (an I2C
+or SPI device that must answer the guest within its transfer), but only when
+all its outputs go to board pins or a bus: in the worker it drives no net of
+the canvas, `onOutput` is not called and no blob is kept. A chip-to-chip net
+between a part in the tab and a custom chip in a worker is not carried.
+`spec` names the WASM (base64, inlined in the bundle so the chip is on its pins
+before the firmware's first instruction), the chip's pins, `pinRename` for the
+pins the element names differently, and `outputs`, the pads the chip drives.
+Everything that treats a custom chip as a chip then treats the part as one:
+its outputs move the nets they are on (LEDs, the next chip, the SPICE solve),
+the solve feeds its inputs back, and two chip pads wired to each other share
+one key ([`customChips/chipBackedParts.ts`](../frontend/src/simulation/customChips/chipBackedParts.ts)).
+
+A part with memory of its own (an EEPROM, a flash) declares `blobs`: by blob
+name, its size in bytes, the component property that keeps it as base64, and
+the byte an erased cell reads. The chip finds it through `vx_blob_size` /
+`vx_blob_read` / `vx_blob_write`, and what it writes goes back into that
+property while it runs and at Stop, so the next Run (and the saved project)
+starts from it ([`customChips/chipBlobs.ts`](../frontend/src/simulation/customChips/chipBlobs.ts)).
+This is the tab's host only: a part that runs in a board's worker
+(`hostInWorker`) is given no blob there, and `vx_blob_size` answers 0. What a
+chip writes is kept only in the project it was attached in: a project loaded
+while it still had unsaved writes does not receive them, whatever its parts'
+ids.
+
+Unlike a custom chip, which the Run check treats as self-powered, a
+chip-backed part is a load that needs its supply wired. Once it is wired up,
+a supply pad (VCC, VDD, VIN, 5V, 3V3) or a ground pad (GND, VSS) that reaches
+no other part is reported as a missing connection, read from the pads `spec`
+lists, so name them as the datasheet does. A pad seated in an empty
+breadboard column counts as open; one wired to a pad of a socket a board is
+plugged into counts as connected, the board's pad being right there.
+
+The 74HC595 is the first one: the element `velxio-74hc595` keeps its pin
+names (DS, SHCP, STCP, MR, Q7S) and runs the gallery's `sn74hc595.c`, rebuilt
+into the bundle by `simulation/parts/chipModels/build.sh`.
 
 ---
 

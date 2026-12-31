@@ -19,7 +19,7 @@ import React, { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { BoardKind } from '../../types/board';
-import { BOARD_KIND_LABELS } from '../../types/board';
+import { BOARD_KIND_LABELS, isStm32BoardKind } from '../../types/board';
 import { blockedByBoardGate, isProBoardKind } from '../../lib/proBoardGate';
 import {
   listProBoards,
@@ -31,7 +31,7 @@ import { useSimulatorStore, DEFAULT_BOARD_POSITION } from '../../store/useSimula
 import { useProjectStore } from '../../store/useProjectStore';
 import { useEditorStore } from '../../store/useEditorStore';
 import { useOscilloscopeStore } from '../../store/useOscilloscopeStore';
-import { getLocaleFromPath, localizedPath } from '../../i18n/path';
+import { showEditorAddress } from '../../utils/editorAddress';
 import { loadExample } from '../../utils/loadExample';
 import type { ExampleProject } from '../../data/examples';
 import { ExampleThumbnail } from '../examples/ExampleThumbnail';
@@ -54,16 +54,16 @@ const BOARD_BLURBS: Record<string, string> = {
   'esp32-cam': 'ESP32 + OV2640 camera, streams to LCD (QEMU)',
   'xiao-esp32-s3': 'Seeed XIAO tiny form, 8MB flash+PSRAM (QEMU)',
   'xiao-esp32-c3': 'Seeed XIAO ESP32-C3 mini board (QEMU)',
+  'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO',
+  'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 36 GPIO',
+  'stm32-bluepill-f103cb': 'STM32F103CB Cortex-M3, 128KB flash, 37 GPIO',
+  'stm32-blackpill-f401': 'STM32F401CE Cortex-M4, 512KB flash, 36 GPIO',
+  'stm32-f4-discovery': 'STM32F407VG Cortex-M4, 1MB flash, 4 onboard LEDs',
+  'stm32-olimex-h405': 'Olimex STM32-H405, F405RG Cortex-M4, 1MB flash',
+  'stm32-netduino-plus2': 'Netduino Plus 2, STM32F405 Cortex-M4, 1MB flash',
+  'stm32-netduino2': 'Netduino 2, STM32F205 Cortex-M3, 1MB flash',
   'esp32-4848s040': 'ESP32-S3 4" 480×480 touch panel, MicroPython + LVGL (QEMU)',
   'waveshare-rp2350-lcd4': 'Waveshare RP2350 4" 480×480 touch panel, MicroPython + LVGL (QEMU)',
-  'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO (QEMU)',
-  'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
-  'stm32-bluepill-f103cb': 'STM32F103CB Cortex-M3, 128KB flash, 37 GPIO (QEMU)',
-  'stm32-blackpill-f401': 'STM32F401CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
-  'stm32-f4-discovery': 'STM32F407VG Cortex-M4, 1MB flash, 4 onboard LEDs (QEMU)',
-  'stm32-olimex-h405': 'Olimex STM32-H405, F405RG Cortex-M4, 1MB flash (QEMU)',
-  'stm32-netduino-plus2': 'Netduino Plus 2, STM32F405 Cortex-M4 (QEMU)',
-  'stm32-netduino2': 'Netduino 2, STM32F205 Cortex-M3 (QEMU, serial)',
   'stm32h7-core-v13': 'STM32H743 Cortex-M7, 1024×600 LTDC, MicroPython + LVGL (Renode)',
   'raspberry-pi-pico': 'RP2040 dual-core Cortex-M0+',
   'raspberry-pi-3': 'ARM64 Cortex-A53 quad-core, Linux/Python (QEMU)',
@@ -214,14 +214,18 @@ export async function applyStarter(kind: string | 'blank'): Promise<void> {
   clearWorkspaceForStarter();
 
   if (kind !== 'blank') {
+    const { workspaceVersion } = useProjectStore.getState();
     let example: ExampleProject | undefined;
     try {
       example = await findBlinkExample(kind);
     } catch {
       example = undefined;
     }
+    // Something else was opened while the gallery or the example was on its
+    // way: the canvas and the address are that one's.
+    if (useProjectStore.getState().workspaceVersion !== workspaceVersion) return;
     if (example) {
-      await loadExample(example);
+      if (!(await loadExample(example))) return;
     } else {
       const fresh = useSimulatorStore.getState();
       const newId = fresh.addBoard(
@@ -233,15 +237,8 @@ export async function applyStarter(kind: string | 'blank'): Promise<void> {
     }
   }
 
-  // The workspace no longer belongs to whatever project URL we were on —
-  // leaving it would silently reload the OLD project over this fresh
-  // workspace on refresh. replaceState, not pushState (a back-entry at the
-  // stale project URL would remount the project route and reload it).
-  const locale = getLocaleFromPath(window.location.pathname);
-  const editorPath = localizedPath('/editor', locale);
-  if (window.location.pathname !== editorPath) {
-    window.history.replaceState(null, '', editorPath);
-  }
+  // The workspace no longer belongs to whatever project URL we were on.
+  showEditorAddress();
 }
 
 export interface StarterSection {
@@ -315,7 +312,16 @@ export function buildStarterSections(defs: ProBoardDef[]): StarterSection[] {
         ...pro('esp-sensairshuttle'),
       ],
     },
-    { title: 'STM32', entries: STM32_BOARDS.map(oss) },
+    // The open boards, then any STM32 board the overlay registered.
+    {
+      title: 'STM32',
+      entries: [
+        ...STM32_BOARDS.map(oss),
+        ...defs
+          .filter((d) => isStm32BoardKind(d.kind))
+          .map((d) => ({ kind: d.kind, blurb: d.description })),
+      ],
+    },
     {
       title: 'Raspberry Pi',
       entries: [

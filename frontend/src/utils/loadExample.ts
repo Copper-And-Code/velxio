@@ -14,12 +14,13 @@ import { useOscilloscopeStore } from '../store/useOscilloscopeStore';
 import { useProjectStore } from '../store/useProjectStore';
 import { useVfsStore } from '../store/useVfsStore';
 import { serverProvidesGalleryLibraries } from '../services/galleryLibrariesGate';
-import { isBoardComponent } from './boardPinMapping';
+import { isBoardComponent, withoutCopyNumber } from './boardPinMapping';
 import { getInstalledLibraries, installLibrary } from '../services/libraryService';
 import { trackOpenExample } from './analytics';
-import { stripBrandPrefix } from './exampleToBuildNetlistInput';
+import { exampleIsBoardless, stripBrandPrefix } from './exampleToBuildNetlistInput';
 import { resolveExamplePartSdFiles, resolveExampleSdFiles } from './sdCardFiles';
 import { exampleWireCorners } from './exampleWireRoutes';
+import { implicitBoardOptions, type ESP32BoardOptions } from '../types/boardOptions';
 
 export interface LibraryInstallProgress {
   total: number;
@@ -95,13 +96,33 @@ function seedChipProgramGroups(example: ExampleProject): {
 }
 
 /**
+ * The options an example board is stored with: what its kind declares (the
+ * module it ships on) under what the example asks for. Partial on purpose,
+ * like `implicitBoardOptions`: the keys nobody set stay with the compiler's
+ * defaults instead of being filled from the dialog's.
+ */
+export function exampleBoardOptions(
+  boardKind: string,
+  requested: Partial<ESP32BoardOptions>,
+): ESP32BoardOptions {
+  return {
+    ...(implicitBoardOptions(boardKind as BoardKind) ?? {}),
+    ...requested,
+  } as ESP32BoardOptions;
+}
+
+/**
  * Load an example project into the editor + simulator stores.
  * Does NOT navigate — the caller is responsible for navigation.
+ *
+ * Resolves to false, with nothing written, when something else was opened
+ * while the example's files were on their way (some weigh 700 KB): until
+ * 2026-12-23 it landed on top of that, a saved project included.
  */
 export async function loadExample(
   example: ExampleProject,
   onLibraryProgress?: (progress: LibraryInstallProgress | null) => void,
-): Promise<void> {
+): Promise<boolean> {
   trackOpenExample(example.title);
 
   // CRITICAL — clear currentProject FIRST, before touching any other store.
@@ -121,6 +142,7 @@ export async function loadExample(
   useProjectStore.getState().clearCurrentProject();
   // Analytics context: compiles/runs from this workspace stamp the example id.
   useProjectStore.getState().setCurrentExampleId(example.id);
+  const { workspaceVersion } = useProjectStore.getState();
 
   // P2.4 — this example's declared manifest (compile scope) is assigned to each
   // board it creates at the END of this function (the boards don't exist yet).
@@ -156,6 +178,9 @@ export async function loadExample(
   // The wire corners made for this example offline (fixed data, nothing is
   // routed here), read before the canvas changes for the same reason.
   const storedCorners = await exampleWireCorners(example);
+
+  // The last wait is over: from here to the end nothing else can come between.
+  if (useProjectStore.getState().workspaceVersion !== workspaceVersion) return false;
 
   const {
     setComponents,
@@ -209,6 +234,18 @@ export async function loadExample(
         const filename = isPiBoardKind(eb.boardKind) ? 'main.cpp' : 'sketch.ino';
         useEditorStore.getState().setActiveGroup(board.activeFileGroupId);
         useEditorStore.getState().loadFiles([{ name: filename, content: eb.code }]);
+      }
+
+      // The Board Options the example is written for (flash mode and speed,
+      // PSRAM, ...): on the board, over what its kind declares, so the
+      // simulator, a download and a flash to the real board all build with
+      // them. Without this a flashed example went out with the generic
+      // defaults (DIO at 40 MHz on a XIAO S3, whose own core uses QIO at
+      // 80 MHz) and ran far slower on the board than it should.
+      if (eb.boardOptions) {
+        useSimulatorStore.getState().updateBoard(boardId, {
+          boardOptions: exampleBoardOptions(eb.boardKind, eb.boardOptions),
+        });
       }
 
       // Built-in SD slot uploads (XIAO Sense): land on the board exactly as
@@ -306,8 +343,7 @@ export async function loadExample(
     // boards as residue. This mirrors the multi-board path above; the
     // setComponents/setWires calls below replace components and wires
     // wholesale.
-    const filter = (example as { boardFilter?: string }).boardFilter;
-    const isBoardless = filter === 'analog' || filter === 'digital';
+    const isBoardless = exampleIsBoardless(example);
 
     boards.forEach((b) => removeBoard(b.id));
 
@@ -418,14 +454,22 @@ export async function loadExample(
       useElectricalStore.getState().setPaused(hasCustomChip);
     }
 
-    // After possibly removing every board, re-read activeBoardId.
-    const liveActiveBoardId = useSimulatorStore.getState().activeBoardId;
+    // After possibly removing every board, re-read the boards and the active one.
+    const { boards: liveBoards, activeBoardId: liveActiveBoardId } = useSimulatorStore.getState();
     // For analog (board-less) examples we leave any 'arduino-uno' references
     // in wires untouched — there shouldn't be any, but if there are we'd
     // rather emit a dangling endpoint than silently graft them onto a board
     // that no longer exists.
+    //
+    // The wires name the board as the example's own project did, which can be
+    // '<kind>-2' (its first board was deleted). The board just placed is asked
+    // before the names this build knows: on a direct link the example can load
+    // before the overlay has registered its kind.
+    const namesBoard = (id: string) =>
+      liveBoards.some((b) => b.id === id || b.boardKind === withoutCopyNumber(id)) ||
+      isBoardComponent(id);
     const remapBoardId = (id: string) =>
-      isBoardComponent(id) && liveActiveBoardId ? liveActiveBoardId : id;
+      liveActiveBoardId && namesBoard(id) ? liveActiveBoardId : id;
 
     setWires(
       (example.wires ?? []).map((wire, i) => ({
@@ -458,4 +502,5 @@ export async function loadExample(
       example.libraries && example.libraries.length ? example.libraries : undefined;
     for (const b of sim.boards) sim.updateBoard(b.id, { libraries: libs });
   }
+  return true;
 }

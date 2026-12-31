@@ -147,6 +147,9 @@ interface RawProject {
   wires_json: string;
 }
 
+/** An entry of boards_json. `kind` is what a program that saves through the API may call it. */
+type SavedBoard = Partial<BoardInstance> & { id: string; boardKind: string; kind?: string };
+
 /** Build a loadProjectState payload from a server ProjectResponse. Falls back
  *  to a single default board when the project predates multi-board persistence. */
 export function buildLoadPayload(project: RawProject) {
@@ -163,10 +166,10 @@ export function buildLoadPayload(project: RawProject) {
     const parsed = JSON.parse(project.boards_json || 'null');
     if (Array.isArray(parsed)) explicitBoardsList = true;
     if (Array.isArray(parsed) && parsed.length > 0) {
-      boards = parsed.map((b: Partial<BoardInstance> & { id: string; boardKind: string }) => ({
+      boards = parsed.map((b: SavedBoard) => ({
         id: b.id,
         name: b.name,
-        boardKind: b.boardKind as BoardKind,
+        boardKind: (b.boardKind || b.kind) as BoardKind,
         x: b.x ?? 50,
         y: b.y ?? 50,
         rotation: b.rotation,
@@ -188,6 +191,8 @@ export function buildLoadPayload(project: RawProject) {
         sdFiles: b.sdFiles,
         // P2.4 — this board's declared manifest (per-board compile scope).
         libraries: b.libraries,
+        // Its files in the languages it left (#664); the loader checks them.
+        otherLanguages: b.otherLanguages,
       }));
     }
   } catch {

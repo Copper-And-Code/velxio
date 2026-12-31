@@ -17,8 +17,17 @@ import type { PinSourceState } from '../spice/types';
 import type { StoreSnapshot } from '../spice/storeAdapter';
 import type { Wire } from '../../types/wire';
 import { buildNetlist } from '../spice/NetlistBuilder';
-import { verifyCircuit, occupiedSourcePairs, sourcePairKey, type VerificationResult } from './circuitVerifier';
+import { prewarmRunNetlist } from '../spice/runNetlist';
+import {
+  verifyCircuit,
+  isSupplySourceId,
+  occupiedSourcePairs,
+  sourcePairKey,
+  type VerificationResult,
+} from './circuitVerifier';
 import { ratedPartFromRegistry } from './partRatings';
+import { powerPinsOfPart } from './partPowerPins';
+import { boardSeatedOnSocketPad } from '../PinTrace';
 
 /** The slice of the simulator store the pre-flight reads. */
 export interface PreflightState {
@@ -149,17 +158,52 @@ export function buildPreflightSnapshot(state: PreflightState): PreflightSnapshot
   return { snap: { components: state.components, wires, boards }, synthesizedPins };
 }
 
+/**
+ * Whether the canvas has anything the pre-flight can check: a board, or a
+ * power source (a battery, the generator, the bench supply, or a part a
+ * private build registered as one with registerSupplySource). With neither,
+ * nothing drives a current and Run goes ahead unchecked. A board-less canvas
+ * powered by a registered pack used to be one of those: every rule the pack
+ * meets was skipped.
+ */
+export function preflightHasSubject(state: Pick<PreflightState, 'components' | 'boards'>): boolean {
+  return state.boards.length > 0 || state.components.some((c) => isSupplySourceId(c.metadataId));
+}
+
+/**
+ * Start the check's solver once the canvas holds something it would analyse
+ * (preflightHasSubject), `delayMs` after that, while the user is still
+ * editing: the first check of a page otherwise starts it, and sat on
+ * "Checking circuit..." for 3.7 to 6.5 s on velxio.dev against 0.1 to
+ * 0.3 s for the next ones (velxio/velxio-prod#283). Once per call; returns
+ * the stop, which also cancels a start not yet made.
+ */
+export function prewarmCircuitCheckWhenNeeded(delayMs = 1500): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let started = false;
+  const look = () => {
+    if (started || timer !== null || !preflightHasSubject(useSimulatorStore.getState())) return;
+    timer = setTimeout(() => {
+      timer = null;
+      started = true;
+      unsubscribe();
+      void prewarmRunNetlist();
+    }, delayMs);
+  };
+  const unsubscribe = useSimulatorStore.subscribe(look);
+  look();
+  return () => {
+    unsubscribe();
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+}
+
 export async function verifyCircuitFromStore(): Promise<VerificationResult | null> {
   try {
     const sim = useSimulatorStore.getState();
     // Skip if the circuit has not got anything analysable on it yet.
-    const hasSource = sim.components.some(
-      (c) =>
-        c.metadataId.startsWith('signal-generator') ||
-        c.metadataId.startsWith('battery') ||
-        c.metadataId.startsWith('power-supply'),
-    );
-    if (!hasSource && sim.boards.length === 0) return null;
+    if (!preflightHasSubject(sim)) return null;
 
     const { snap, synthesizedPins } = buildPreflightSnapshot({
       components: sim.components.map((c) => ({ id: c.id, metadataId: c.metadataId, properties: c.properties })),
@@ -167,8 +211,14 @@ export async function verifyCircuitFromStore(): Promise<VerificationResult | nul
       boards: sim.boards.map((b) => ({ id: b.id, boardKind: b.boardKind })),
     });
     const input = buildInputFromStore(snap);
-    // The transistors are held to the ratings in their metadata (#138).
-    const result = await verifyCircuit(input, { synthesizedPins, ratingsOf: ratedPartFromRegistry });
+    // The transistors are held to the ratings in their metadata (#138). A
+    // board plugged into a socket is on the socket's pads with no wire drawn.
+    const result = await verifyCircuit(input, {
+      synthesizedPins,
+      ratingsOf: ratedPartFromRegistry,
+      powerPinsOf: powerPinsOfPart,
+      socketSeatedPad: (componentId, pinName) => boardSeatedOnSocketPad(sim, componentId, pinName) !== null,
+    });
     // Concise outcome log: verification failing silently in production is
     // hard to spot otherwise (the rules read 0 A when currents are missing).
     console.log(

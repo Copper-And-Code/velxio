@@ -6,6 +6,7 @@ import React, { useRef, useState, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSimulation } from '../simulation/spice/start';
 import { useSEO } from '../utils/useSEO';
+import { getSeoMeta } from '../seoRoutes';
 import { getLocaleFromPath, localizedPath } from '../i18n/path';
 import { restoreStashedWorkspace } from '../utils/workspaceDraft';
 import { CodeEditor } from '../components/editor/CodeEditor';
@@ -20,6 +21,7 @@ import { WorldPanel } from '../components/world/WorldPanel';
 import { useWorldStore } from '../world/useWorldStore';
 import { SerialMonitor } from '../components/simulator/SerialMonitor';
 import { Oscilloscope } from '../components/simulator/Oscilloscope';
+import { tradeHeight } from '../utils/panelSplit';
 import { AppHeader } from '../components/layout/AppHeader';
 import { triggerSaveAction } from '../lib/proSaveAction';
 import { GitHubStarBanner } from '../components/layout/GitHubStarBanner';
@@ -36,10 +38,13 @@ import {
 } from '../components/editor/NewProjectDialog';
 import { useAutoSaveProject } from '../hooks/useAutoSaveProject';
 import { registerEditorCommand } from '../lib/editorCommands';
+import { takeNewProjectRequest } from '../lib/newProjectRequest';
 import { whenNewsClear } from '../lib/newsGate';
 import { EditorMenuBar } from '../components/editor/EditorMenuBar';
 import type { CompilationLog } from '../utils/compilationLogger';
+import { isTypingTarget } from '../utils/isTypingTarget';
 import '../App.css';
+import '../components/editor/Workspace.css';
 
 const MOBILE_BREAKPOINT = 768;
 
@@ -76,12 +81,7 @@ const resizeHandleStyle: React.CSSProperties = {
 
 export const EditorPage: React.FC = () => {
   const { t } = useTranslation();
-  useSEO({
-    title: 'Multi-Board Simulator Editor — Arduino, ESP32, RP2040, RISC-V | Velxio',
-    description:
-      'Write, compile and simulate Arduino, ESP32, Raspberry Pi Pico, ESP32-C3, and Raspberry Pi 3 code in your browser. 19 boards, 5 CPU architectures, 48+ components. Free and open-source.',
-    url: 'https://velxio.dev/editor',
-  });
+  useSEO(getSeoMeta('/editor')!);
 
   // Silent auto-save for the loaded project (only fires when authed AND
   // currentProject has a UUID — see useAutoSaveProject for the gating rules).
@@ -107,6 +107,11 @@ export const EditorPage: React.FC = () => {
   const compileLogs = useCompileLogsStore((s) => s.logs);
   const setCompileLogs = useCompileLogsStore((s) => s.setLogs);
   const [bottomPanelHeight, setBottomPanelHeight] = useState(BOTTOM_PANEL_DEFAULT);
+  // The serial monitor and the scope under the canvas each keep a height of
+  // their own (velxio/velxio-prod#276): they shared the console's, so the
+  // handle between them grew or shrank both at once.
+  const [serialPanelHeight, setSerialPanelHeight] = useState(BOTTOM_PANEL_DEFAULT);
+  const [scopePanelHeight, setScopePanelHeight] = useState(BOTTOM_PANEL_DEFAULT);
   const [showStarBanner, setShowStarBanner] = useState(false);
   const [starRound, setStarRound] = useState<1 | 2>(1);
 
@@ -143,8 +148,13 @@ export const EditorPage: React.FC = () => {
   // announcement flow is done (nothing to show, or its modal was closed).
   // The 2.5s bound applies only while the news decision is pending, so a
   // dead feed can't hold the dialog hostage — see lib/newsGate.ts.
+  //
+  // A page that sent the person here to start something new asked for the
+  // window (lib/newProjectRequest.ts): then it opens whatever is on the
+  // canvas, which Cancel leaves as it is.
   useEffect(() => {
-    if (starterDialogShownThisLoad) return;
+    const requested = takeNewProjectRequest();
+    if (starterDialogShownThisLoad && !requested) return;
     const locale = getLocaleFromPath(window.location.pathname);
     // /editor is prerendered, so a fresh load arrives as /editor/ (nginx
     // adds the slash); client-side navigation lands on /editor. Both count.
@@ -157,12 +167,14 @@ export const EditorPage: React.FC = () => {
       sim.boards[0].id === 'arduino-uno' &&
       sim.components.length === 2 &&
       sim.components.every((c) => c.id === 'led_builtin' || c.id === 'r_builtin');
-    if (!pristine) return;
+    if (!pristine && !requested) return;
     starterDialogShownThisLoad = true;
     // The default board (the STM32H743 Core) behind the dialog, not an empty canvas.
-    void applyStarter(DEFAULT_STARTER_KIND).catch((err) =>
-      console.error('[editor] default starter failed:', err),
-    );
+    if (pristine) {
+      void applyStarter(DEFAULT_STARTER_KIND).catch((err) =>
+        console.error('[editor] default starter failed:', err),
+      );
+    }
     let cancelled = false;
     void whenNewsClear(2500).then(() => {
       if (!cancelled) setShowNewProjectDialog(true);
@@ -334,13 +346,7 @@ export const EditorPage: React.FC = () => {
   // working untouched.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t) {
-        const tag = t.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {
-          return;
-        }
-      }
+      if (isTypingTarget(e.target)) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       const k = e.key.toLowerCase();
       const sim = useSimulatorStore.getState();
@@ -432,6 +438,56 @@ export const EditorPage: React.FC = () => {
     [bottomPanelHeight],
   );
 
+  /**
+   * A row-resize drag: `apply` gets how far the pointer moved up since the
+   * press (pixels), with the heights as they were at the press.
+   */
+  const startRowResize = useCallback((e: React.MouseEvent, apply: (up: number) => void) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const onMove = (ev: MouseEvent) => apply(startY - ev.clientY);
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  }, []);
+
+  const clampPanel = (h: number) => Math.max(BOTTOM_PANEL_MIN, Math.min(BOTTOM_PANEL_MAX, h));
+
+  // The handle above the serial monitor trades height with the canvas.
+  const handleSerialResizeMouseDown = (e: React.MouseEvent) => {
+    const start = serialPanelHeight;
+    startRowResize(e, (up) => setSerialPanelHeight(clampPanel(start + up)));
+  };
+
+  // The handle above the scope: with the serial monitor open it sits between
+  // the two and moves height from one to the other; alone, it trades with
+  // the canvas.
+  const handleScopeResizeMouseDown = (e: React.MouseEvent) => {
+    const startScope = scopePanelHeight;
+    const startSerial = serialPanelHeight;
+    startRowResize(e, (up) => {
+      if (!serialMonitorOpen) {
+        setScopePanelHeight(clampPanel(startScope + up));
+        return;
+      }
+      const next = tradeHeight(
+        { upper: startSerial, lower: startScope },
+        up,
+        BOTTOM_PANEL_MIN,
+        BOTTOM_PANEL_MAX,
+      );
+      setSerialPanelHeight(next.upper);
+      setScopePanelHeight(next.lower);
+    });
+  };
+
   const handleExplorerResizeMouseDown = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
@@ -469,6 +525,10 @@ export const EditorPage: React.FC = () => {
      tree scrolls ABOVE it instead of disappearing underneath a floating
      box; when the explorer is collapsed it falls back to the small fixed
      corner box (avatar only there — no room for a name). */
+  /** The corner box's height plus its 8 px from the bottom: the console
+   *  keeps that strip clear so Sign in / Sign up do not cover the start of
+   *  its last lines (velxio/velxio-prod#298). */
+  const CORNER_BOX_INSET = 48;
   const accountBlock = !isMobile ? (
     // Just the account button. Language lives in the menubar's Language
     // menu (for everyone) and inside the account menu (for signed-in
@@ -765,6 +825,7 @@ export const EditorPage: React.FC = () => {
                     onClose={() => setConsoleOpen(false)}
                     logs={compileLogs}
                     onClear={() => setCompileLogs([])}
+                    bottomInset={!explorerOpen && accountBlock ? CORNER_BOX_INSET : 0}
                   />
                 </div>
               </>
@@ -805,11 +866,12 @@ export const EditorPage: React.FC = () => {
           {serialMonitorOpen && (
             <>
               <div
-                onMouseDown={handleBottomPanelResizeMouseDown}
+                onMouseDown={handleSerialResizeMouseDown}
                 style={resizeHandleStyle}
                 title={t('editor.shell.dragResize')}
+                data-testid="serial-resize-handle"
               />
-              <div style={{ height: bottomPanelHeight, flexShrink: 0 }}>
+              <div style={{ height: serialPanelHeight, flexShrink: 0 }} data-testid="serial-panel">
                 <SerialMonitor />
               </div>
             </>
@@ -817,11 +879,12 @@ export const EditorPage: React.FC = () => {
           {oscilloscopeOpen && (
             <>
               <div
-                onMouseDown={handleBottomPanelResizeMouseDown}
+                onMouseDown={handleScopeResizeMouseDown}
                 style={resizeHandleStyle}
                 title={t('editor.shell.dragResize')}
+                data-testid="scope-resize-handle"
               />
-              <div style={{ height: bottomPanelHeight, flexShrink: 0 }}>
+              <div style={{ height: scopePanelHeight, flexShrink: 0 }} data-testid="scope-panel">
                 <Oscilloscope />
               </div>
             </>

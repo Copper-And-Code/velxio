@@ -17,6 +17,7 @@ import { resolve } from 'node:path';
 import { PartInspectorDialog } from '../components/simulator/PartInspectorDialog';
 import { useSimulatorStore } from '../store/useSimulatorStore';
 import type { ComponentMetadata } from '../types/component-metadata';
+import { ldrParams } from '../simulation/spice/ldrModel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as { ResizeObserver?: unknown }).ResizeObserver ??= class {
@@ -64,7 +65,6 @@ function openDialog(id: string, metadata: ComponentMetadata, properties: Record<
         componentId: id,
         componentMetadata: metadata,
         componentProperties: comp.properties,
-        position: { x: 0, y: 0 },
         pinInfo: [],
         onClose: () => {},
         onDelete: () => {},
@@ -159,5 +159,135 @@ describe('the inspector shows what a number field means', () => {
     openDialog('ps', meta('power-supply'), { mode: 'dc', voltage: '', frequency: 50, currentLimit: 1 });
     const [note] = errors();
     expect(note).toContain('5 V');
+  });
+});
+
+// velxio/velxio-prod#289: a resistor's value took "39k" and "4k7", but the
+// sensors' constants were number boxes that refused them: the NTC module's
+// "Fixed resistor (Ω)" and the photoresistor's "RL10 (kΩ)" wanted 39000.
+describe('the sensors\' magnitude fields take value notation (#289)', () => {
+  const inputOf = (label: string) => {
+    const row = [...document.querySelectorAll('.pid-row')].find(
+      (r) => r.querySelector('.pid-row-label')?.textContent === label,
+    );
+    return row?.querySelector<HTMLInputElement>('input') ?? null;
+  };
+  const props = (id: string) => useSimulatorStore.getState().components.find((c) => c.id === id)!.properties;
+
+  it('the NTC module\'s fixed resistor takes "39k" and reads 39 kΩ', () => {
+    openDialog('rt1', meta('ntc-temperature-sensor'), { pullup: 10000 });
+    const input = inputOf('Fixed resistor (Ω)');
+    expect(input, 'the field').not.toBeNull();
+    expect(input!.type).toBe('text');
+    type(input!, '39k');
+    expect(props('rt1').pullup).toBe('39k');
+    expect(readouts()).toContain('= 39 kΩ');
+  });
+
+  it('the photoresistor\'s RL10 (kΩ) takes "39k" as 39 kΩ, and a plain number stays in kΩ', () => {
+    openDialog('ldr1', meta('photoresistor-sensor'), { rl10: 15 });
+    const input = inputOf('RL10 (kΩ)');
+    expect(input, 'the field').not.toBeNull();
+    expect(input!.type).toBe('text');
+    type(input!, '39k');
+    expect(ldrParams(props('ldr1')).rl10).toBe(39);
+    type(input!, '6');
+    expect(ldrParams(props('ldr1')).rl10).toBe(6);
+  });
+
+  it('a field that is not a magnitude stays a number box', () => {
+    openDialog('hb', meta('heart-beat-sensor'), { bpm: 72 });
+    const box = [...document.querySelectorAll<HTMLInputElement>('.pid-tab-body input.pid-input')].find(
+      (i) => i.value === '72',
+    );
+    expect(box?.type).toBe('number');
+  });
+});
+
+// velxio/velxio-prod#290: the inspector edited only list, text and number
+// fields. The relay's integrated diode (include_flyback) and the power
+// transistors' heatsink sat in the read-only defaults, under their stored
+// names and with the catalogue's default: a book project with the diode
+// removed still said "true", and chapters 8 and 13 ask the reader to tick or
+// untick that box.
+describe('the inspector edits on/off fields (#290)', () => {
+  const box = (label: string) => {
+    const row = [...document.querySelectorAll('.pid-row')].find(
+      (r) => r.querySelector('.pid-row-label')?.textContent === label,
+    );
+    return row?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
+  };
+  const props = (id: string) => useSimulatorStore.getState().components.find((c) => c.id === id)!.properties;
+  const click = (el: HTMLElement) => act(() => el.click());
+
+  it('the relay\'s diode is a checkbox with its label, showing the project\'s value', () => {
+    openDialog('k1', meta('relay'), { coil_voltage: 5, include_flyback: false });
+    const diode = box('Flyback diode');
+    expect(diode, 'the checkbox').not.toBeNull();
+    expect(diode!.checked).toBe(false);
+    click(diode!);
+    expect(props('k1').include_flyback).toBe(true);
+    // Not listed again among the read-only defaults under its stored name.
+    const dim = [...document.querySelectorAll('.pid-row--dim .pid-row-label')].map((e) => e.textContent);
+    expect(dim).not.toContain('include_flyback');
+  });
+
+  it('a saved "false" reads unticked, and a missing value takes the catalogue default', () => {
+    openDialog('k2', meta('relay'), { include_flyback: 'false' });
+    expect(box('Flyback diode')!.checked).toBe(false);
+    unsubscribe?.();
+    unsubscribe = null;
+    act(() => root.unmount());
+    root = createRoot(host);
+    openDialog('k3', meta('relay'), {});
+    expect(box('Flyback diode')!.checked).toBe(true);
+  });
+
+  it('a power transistor\'s heatsink can be ticked', () => {
+    openDialog('q1', meta('mosfet-irf540'), {});
+    const sink = box('Heatsink');
+    expect(sink, 'the checkbox').not.toBeNull();
+    expect(sink!.checked).toBe(false);
+    click(sink!);
+    expect(props('q1').heatsink).toBe(true);
+  });
+});
+
+
+describe('the relay netlist reads a saved "false" as no diode (#290)', () => {
+  it('include_flyback "false" leaves the diode out', async () => {
+    const { buildNetlist } = await import('../simulation/spice/NetlistBuilder');
+    const w = (id: string, a: [string, string], b: [string, string]) => ({
+      id,
+      start: { componentId: a[0], pinName: a[1] },
+      end: { componentId: b[0], pinName: b[1] },
+    });
+    const input = (flag: unknown) => ({
+      // The relay-pull-in spec's circuit: the coil on a bench supply, COM
+      // through NO to a 1 k load (a relay with nothing on its contacts is
+      // left out of the deck).
+      components: [
+        { id: 'psu1', metadataId: 'power-supply', properties: { voltage: 5, currentLimit: 1 } },
+        { id: 'k1', metadataId: 'relay', properties: { coil_voltage: 5, include_flyback: flag } },
+        { id: 'rl', metadataId: 'resistor', properties: { value: '1000' } },
+      ],
+      wires: [
+        w('w1', ['psu1', '+'], ['k1', 'COIL+']),
+        w('w2', ['k1', 'COIL-'], ['psu1', '-']),
+        w('w3', ['psu1', '+'], ['k1', 'COM']),
+        w('w4', ['k1', 'NO'], ['rl', '1']),
+        w('w5', ['rl', '2'], ['psu1', '-']),
+      ],
+      boards: [],
+      analysis: { kind: 'op' as const },
+    });
+    // The deck's first line is a timestamp.
+    const deck = (flag: unknown) => buildNetlist(input(flag) as never).netlist.replace(/^\* Velxio circuit @.*\n/, '');
+    const withDiode = deck(true);
+    const text = deck('false');
+    const bool = deck(false);
+    expect(withDiode).toMatch(/^D_k1_fly /m);
+    expect(text).toBe(bool);
+    expect(text).not.toMatch(/^D_k1_fly /m);
   });
 });

@@ -33,7 +33,8 @@
  * `bootloaderHint` / `enterBootloader` seam methods.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { DropdownSelect } from '../ui/DropdownSelect';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { BoardInstance } from '../../store/useSimulatorStore';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
@@ -53,8 +54,13 @@ import {
 } from '../../lib/proWebFlash';
 import { openExternal } from '../../desktop/tauriBridge';
 import { useEditorStore } from '../../store/useEditorStore';
+import { useMessageDialogStore } from '../../store/useMessageDialogStore';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useProjectStore } from '../../store/useProjectStore';
 import { boardDisplayName } from '../../types/board';
+import type { ESP32BoardOptions } from '../../types/boardOptions';
+import { isEsp32Family } from '../../types/boardOptions';
+import { FlashBoardSettings } from './FlashBoardSettings';
 import {
   compileBoardForFlash,
   currentSourceFingerprint,
@@ -73,7 +79,17 @@ interface Props {
   board: BoardInstance;
   fqbn: string;
   onClose: () => void;
+  /** Build settings proposed by whoever opened the dialog (the agent's card,
+   *  from the module the user named). Shown for the user to accept; never
+   *  applied on their own. */
+  suggestedOptions?: Partial<ESP32BoardOptions> | null;
+  /** Who opened the dialog with them ('agent', ...). */
+  suggestionSource?: string;
 }
+
+/** The dialog's layer, and the Board Options dialog it opens above it. */
+const FLASH_Z = 9600;
+const OPTIONS_Z = FLASH_Z + 100;
 
 type ModalState =
   | { kind: 'loading-ports' }
@@ -98,7 +114,13 @@ type ModalState =
 /** Progress of the optional "reboot into bootloader" step. */
 type BootStatus = { phase: 'idle' | 'busy' | 'done' | 'failed'; message?: string };
 
-export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
+export const FlashModal = ({
+  board: boardProp,
+  fqbn,
+  onClose,
+  suggestedOptions = null,
+  suggestionSource,
+}: Props) => {
   const { t } = useTranslation();
   // Read the board LIVE from the store: a compile inside this dialog updates
   // compiledProgram / compiledSourceHash and the prop would go stale.
@@ -131,8 +153,9 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
   // The flash builds an image of its own when the simulator's is not what
   // this board should run: another chip (a revision), or a build that only
   // serves the simulator (needsHardwareBuild: an RP2040's Serial on UART0,
-  // an ESP32's WiFi credentials swapped for the simulated network). Everyone
-  // else is flashed with the program the simulator runs. Asked of the board
+  // an ESP32 Arduino sketch's loop() that sleeps a tick per pass, an ESP32's
+  // WiFi credentials swapped for the simulated network). Everyone else is
+  // flashed with the program the simulator runs. Asked of the board
   // as it is NOW: a compile inside the dialog can be what tells.
   const ownBuildFor = useCallback(
     (b: BoardInstance) => isAltRevision || needsHardwareBuild(b, hwFqbn),
@@ -162,6 +185,20 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
   const [bootStatus, setBootStatus] = useState<BootStatus>({ phase: 'idle' });
   // Abort handle for an in-flight web flash (closing the modal cancels).
   const abortRef = useRef<AbortController | null>(null);
+  // ESP32 build settings (flash, PSRAM, partitions) are shown and changed
+  // here; MicroPython boards flash a prebuilt firmware they do not apply to.
+  const showSettings = isEsp32Family(board.boardKind) && !isMpy;
+  // Erasing the whole chip first is the Web Serial ESP32 flasher's to do.
+  // Per flash: it starts from the board's own "Erase flash on upload".
+  const canErase = showSettings && isWebMode;
+  const [eraseAll, setEraseAll] = useState<boolean>(
+    () => board.boardOptions?.eraseFlashOnUpload === true,
+  );
+  // The settings box unmounts while the dialog compiles and flashes; what
+  // it must remember across that lives here: the proposal the user
+  // answered, and whether the settings were changed from this dialog.
+  const [answeredSuggestion, setAnsweredSuggestion] = useState<Partial<ESP32BoardOptions> | null>(null);
+  const [settingsChanged, setSettingsChanged] = useState(false);
 
   // ── Initial state: enumerate ports (desktop) or arm the web flow ──
   useEffect(() => {
@@ -241,7 +278,9 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
           setState({
             kind: 'error',
             port,
-            message: t('editor.flash.compileFailed', { error: outcome.error }),
+            message: outcome.sourcesChanged
+              ? t('editor.flash.sourcesChanged')
+              : t('editor.flash.compileFailed', { error: outcome.error }),
             log: [...logRef.current],
             stage: 'compile',
           });
@@ -519,6 +558,7 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
               boardKind: board.boardKind,
               fqbn: hwFqbn,
               binaryBase64: (program && hardwareProgram(program)) ?? program ?? '',
+              eraseAll: canErase && eraseAll,
               signal: ctrl.signal,
               onProgress,
             });
@@ -541,35 +581,78 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
     } finally {
       abortRef.current = null;
     }
-  }, [board.id, board.boardKind, board.activeFileGroupId, isMpy, ensureProgram, hardwareProgram, hwFqbn]);
+  }, [board.id, board.boardKind, board.activeFileGroupId, isMpy, ensureProgram, hardwareProgram, hwFqbn, canErase, eraseAll]);
 
   const handleClose = useCallback(() => {
     abortRef.current?.abort();
     onClose();
   }, [onClose]);
 
+  // Unmounted any other way (the canvas opened it for another board, the
+  // board was removed): a flash in flight must not go on without a dialog.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  // Escape closes the dialog, except while it compiles or writes: a stray
+  // key must not abort a flash half way.
+  const busy = state.kind === 'compiling' || state.kind === 'flashing';
+  useEffect(() => {
+    if (busy) return;
+    const onKey = (e: KeyboardEvent) => {
+      // A message dialog above this one handles its own Escape.
+      if (e.key === 'Escape' && !useMessageDialogStore.getState().open) handleClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, handleClose]);
+
   // ── Render ──────────────────────────────────────────────────────
-  const boardLabel = board.boardKind;
+  // The board's name as the canvas shows it ("ESP32-S3 DevKit", or what the
+  // user called it), not its internal kind ("esp32-s3").
+  const boardLabel = boardDisplayName(board) ?? board.boardKind;
   // Entitlement (desktop: paid license only — see lib/proWebFlash.ts).
   const flashAllowed = hardwareFlashAllowed();
+  const settings: ReactNode = showSettings ? (
+    <FlashBoardSettings
+      board={board}
+      canErase={canErase}
+      eraseAll={eraseAll}
+      onEraseChange={setEraseAll}
+      suggestion={suggestedOptions}
+      suggestionSource={suggestionSource}
+      answered={answeredSuggestion}
+      onAnswer={setAnsweredSuggestion}
+      changed={settingsChanged}
+      onChanged={() => setSettingsChanged(true)}
+      optionsZIndex={OPTIONS_Z}
+    />
+  ) : null;
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(panelRef);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby={`flash-title-${board.id}`}
       style={{
         position: 'fixed',
         inset: 0,
         background: 'var(--color-bg-overlay)',
         backdropFilter: 'blur(4px)',
-        zIndex: 9600,
+        zIndex: FLASH_Z,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
       }}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         style={{
+          outline: 'none',
+          // The settings box, a proposal and the notices can outgrow a
+          // short window: the panel scrolls instead of hiding its button.
+          overflowY: 'auto',
           width: 560,
           maxWidth: 'calc(100vw - 32px)',
           maxHeight: 'calc(100vh - 64px)',
@@ -586,7 +669,7 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
+          <h2 id={`flash-title-${board.id}`} style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
             {t('editor.flash.title', { board: boardLabel })}
           </h2>
           <button
@@ -608,9 +691,9 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
             state.kind === 'picking') && (
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--wb-11)' }}>
               {t('editor.flash.revision')}
-              <select
+              <DropdownSelect
                 value={revisionId ?? ''}
-                onChange={(e) => pickRevision(e.target.value)}
+                onValueChange={(value) => pickRevision(value)}
                 style={{ ...selectStyle, flex: 1 }}
               >
                 {revisions.map((r) => (
@@ -618,7 +701,7 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
                     {r.label}
                   </option>
                 ))}
-              </select>
+              </DropdownSelect>
             </label>
           )}
 
@@ -631,6 +714,8 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
         {flashAllowed && state.kind === 'picking' && (
           <PickerView
             status={buildStatus}
+            settings={settings}
+            settingsChanged={settingsChanged}
             ports={state.ports}
             selected={state.selectedPath}
             onSelect={(p) => setState({ ...state, selectedPath: p })}
@@ -643,6 +728,8 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
           <WebReadyView
             board={board}
             status={buildStatus}
+            settings={settings}
+            settingsChanged={settingsChanged}
             mpyWebOk={mpyWebOk}
             onFlash={() => void doWebFlash()}
             bootloader={bootloaderHint}
@@ -848,6 +935,10 @@ const PaidGateView = ({ onClose }: { onClose: () => void }) => {
 
 interface PickerProps {
   status: BuildStatus;
+  /** The ESP32 build settings box, or null. */
+  settings: ReactNode;
+  /** The settings were changed from this dialog (the box says it rebuilds). */
+  settingsChanged: boolean;
   ports: SerialPortInfo[];
   selected: string | null;
   onSelect: (path: string) => void;
@@ -875,9 +966,12 @@ function buildStatusOf(
   return needsOwnBuild ? 'own' : 'fresh';
 }
 
-const BuildNotice = ({ status }: { status: BuildStatus }) => {
+const BuildNotice = ({ status, settingsChanged = false }: { status: BuildStatus; settingsChanged?: boolean }) => {
   const { t } = useTranslation();
   if (status === 'fresh' || status === 'own' || status === 'mpy') return null;
+  // Stale because the settings changed here: the settings box already says
+  // the program is rebuilt with them ("the code changed" would be wrong).
+  if (status === 'stale' && settingsChanged) return null;
   return (
     <div
       style={{
@@ -902,7 +996,7 @@ const flashButtonLabel = (t: (k: string) => string, status: BuildStatus, web: bo
   return web ? t('editor.flash.connectFlash') : t('editor.flash.flash');
 };
 
-const PickerView = ({ status, ports, selected, onSelect, onRefresh, onFlash }: PickerProps) => {
+const PickerView = ({ status, settings, settingsChanged, ports, selected, onSelect, onRefresh, onFlash }: PickerProps) => {
   const { t } = useTranslation();
 
   if (ports.length === 0) {
@@ -934,9 +1028,9 @@ const PickerView = ({ status, ports, selected, onSelect, onRefresh, onFlash }: P
       <label style={{ display: 'block', marginBottom: 6, fontSize: 12, color: 'var(--wb-11)' }}>
         {t('editor.flash.serialPort')}
       </label>
-      <select
+      <DropdownSelect
         value={selected ?? ''}
-        onChange={(e) => onSelect(e.target.value)}
+        onValueChange={(value) => onSelect(value)}
         style={selectStyle}
       >
         {ports.map((p) => (
@@ -944,9 +1038,11 @@ const PickerView = ({ status, ports, selected, onSelect, onRefresh, onFlash }: P
             {portLabel(p)}
           </option>
         ))}
-      </select>
+      </DropdownSelect>
 
-      <BuildNotice status={status} />
+      {settings && <div style={{ marginTop: 12 }}>{settings}</div>}
+
+      <BuildNotice status={status} settingsChanged={settingsChanged} />
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
         <button type="button" onClick={onRefresh} style={secondaryBtnStyle}>
@@ -970,6 +1066,10 @@ const PickerView = ({ status, ports, selected, onSelect, onRefresh, onFlash }: P
 interface WebReadyProps {
   board: BoardInstance;
   status: BuildStatus;
+  /** The ESP32 build settings box, or null. */
+  settings: ReactNode;
+  /** The settings were changed from this dialog (the box says it rebuilds). */
+  settingsChanged: boolean;
   /** MicroPython path available (overlay implements firmware+upload). */
   mpyWebOk: boolean;
   onFlash: () => void;
@@ -986,6 +1086,8 @@ interface WebReadyProps {
 const WebReadyView = ({
   board,
   status,
+  settings,
+  settingsChanged,
   mpyWebOk,
   onFlash,
   bootloader,
@@ -1022,6 +1124,8 @@ const WebReadyView = ({
         <BootloaderPanel hint={bootloader} status={bootStatus} onEnter={onEnterBootloader} />
       )}
 
+      {settings}
+
       {downloaded && (
         <div style={{ padding: 10, background: 'var(--color-feedback-success-soft)', color: 'var(--color-feedback-success)', borderRadius: 4, fontSize: 12, marginBottom: 12 }}>
           {drive
@@ -1031,7 +1135,7 @@ const WebReadyView = ({
       )}
 
       <div style={{ marginBottom: 12 }}>
-        <BuildNotice status={status} />
+        <BuildNotice status={status} settingsChanged={settingsChanged} />
       </div>
 
       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

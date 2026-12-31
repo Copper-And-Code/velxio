@@ -14,18 +14,16 @@
  *   denied     red, click-to-retry
  *   error      red, hover for message
  */
+import { CameraIcon } from '../ui/CustomIcons';
 import React from 'react';
 import { useWebcamFrames } from '../../hooks/useWebcamFrames';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
 
 interface CameraToggleProps {
   boardId: string | null;
-  /** Per-board frame byte budget (see useWebcamFrames). Omit for the
-   *  default QEMU ESP32-CAM bound. */
-  maxFrameBytes?: number;
 }
 
-export const CameraToggle: React.FC<CameraToggleProps> = ({ boardId, maxFrameBytes }) => {
+export const CameraToggle: React.FC<CameraToggleProps> = ({ boardId }) => {
   const {
     status,
     errorMessage,
@@ -35,7 +33,7 @@ export const CameraToggle: React.FC<CameraToggleProps> = ({ boardId, maxFrameByt
     lastDownscaled,
     start,
     stop,
-  } = useWebcamFrames(maxFrameBytes);
+  } = useWebcamFrames();
 
   // Auto-start when the sketch RUNS. An ESP32-CAM sketch exists to capture, so
   // waiting for a click on this toggle just reads as "the camera is broken":
@@ -137,19 +135,7 @@ export const CameraToggle: React.FC<CameraToggleProps> = ({ boardId, maxFrameByt
             : undefined,
       }}
     >
-      <svg
-        width="16"
-        height="16"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-        <circle cx="12" cy="13" r="4" />
-      </svg>
+      <CameraIcon size={16} />
       <span>
         {isOn ? `Camera ${framesSent}` : 'Camera'}
       </span>

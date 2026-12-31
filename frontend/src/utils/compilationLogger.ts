@@ -3,6 +3,8 @@
  */
 
 import type { CompileResult } from '../services/compilation';
+import { compilerLocation, type BuildLocation } from '../lib/compileDiagnostics';
+import type { WorkspaceFile } from '../store/useEditorStore';
 
 /** Which run target a log line belongs to — lets the console group output by
  *  board / chip, the way multiple Arduinos already stream. Optional: lines with
@@ -11,7 +13,8 @@ import type { CompileResult } from '../services/compilation';
 export interface CompileTarget {
   id: string;
   label: string;
-  kind: 'board' | 'chip';
+  /** 'check' is the Circuit check's group: the console gives it no tag. */
+  kind: 'board' | 'chip' | 'check';
 }
 
 export interface CompilationLog {
@@ -19,6 +22,10 @@ export interface CompilationLog {
   type: 'info' | 'success' | 'error' | 'warning' | 'core-install';
   message: string;
   target?: CompileTarget;
+  location?: BuildLocation;
+  /** Said by a chip while it ran (customChips/chipOutput.ts), not by the
+   *  compiler. */
+  run?: boolean;
 }
 
 /** The target of the console's "Circuit check" group: the pre-run findings
@@ -26,11 +33,20 @@ export interface CompilationLog {
  *  'error' type, and they are not the compiler's. */
 export const CIRCUIT_CHECK_TARGET_ID = 'circuit-check';
 
+/** The console group of the pre-run findings and the runtime faults. Not a
+ *  board: on a canvas with no board it said BOARD all the same
+ *  (velxio/velxio-prod#294). */
+export const CIRCUIT_CHECK_TARGET: CompileTarget = {
+  id: CIRCUIT_CHECK_TARGET_ID,
+  label: 'Circuit check',
+  kind: 'check',
+};
+
 /** The error lines a compile wrote: every error line but the Circuit check's
- *  (velxio/velxio-prod#222). A short or a burnt LED on a build that compiled
- *  is not a compile to diagnose. */
+ *  (velxio/velxio-prod#222) and a running chip's (#506). A short or a burnt
+ *  LED on a build that compiled is not a compile to diagnose. */
 export function compileErrorCount(logs: CompilationLog[]): number {
-  return logs.filter((l) => l.type === 'error' && l.target?.id !== CIRCUIT_CHECK_TARGET_ID).length;
+  return logs.filter((l) => l.type === 'error' && l.target?.id !== CIRCUIT_CHECK_TARGET_ID && !l.run).length;
 }
 
 /** Build-system chatter with no signal for the user: CMake configure status,
@@ -67,6 +83,7 @@ export function parseCompileResult(
    *  success, and on failure re-emits only the error/warning lines (for the
    *  red/yellow highlighting the plain live stream lacked). */
   streamedLive = false,
+  sources?: { groupId: string; files: readonly WorkspaceFile[] },
 ): CompilationLog[] {
   const logs: CompilationLog[] = [];
   const now = new Date();
@@ -158,5 +175,11 @@ export function parseCompileResult(
     logs.push({ timestamp: now, type: 'error', message: `✕ ${errorMsg}` });
   }
 
-  return target ? logs.map((l) => ({ ...l, target })) : logs;
+  return logs.map((log) => ({
+    ...log,
+    ...(target ? { target } : {}),
+    ...(sources && (log.type === 'error' || log.type === 'warning')
+      ? { location: compilerLocation(log.message, sources.groupId, sources.files) }
+      : {}),
+  }));
 }

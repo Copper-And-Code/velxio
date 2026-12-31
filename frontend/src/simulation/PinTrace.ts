@@ -133,6 +133,8 @@ export interface TraceResult {
   /** For a supply / GND pad (arduinoPin -1): the pad's name ('GND', '3V3'...),
    *  so a caller can tell ground from a supply. */
   railName?: string;
+  /** For a synthetic key: a chip that has a pin on that net. */
+  chipId?: string;
 }
 
 /** boardPinToNumber's answer for a supply / GND / reset pad. */
@@ -270,18 +272,50 @@ function traceThroughSocket(
   componentId: string,
   pinName: string,
 ): { pin: number; boardId: string } | null {
-  if (typeof document === 'undefined') return null;
+  for (const b of boardsSeatedOn(state, componentId)) {
+    const pin = boardPinToNumber(b.boardKind, pinName);
+    if (pin !== null) return { pin, boardId: b.id };
+  }
+  return null;
+}
+
+/** The boards seated on component `componentId`, when it is a socket. */
+function boardsSeatedOn(
+  state: Pick<TraceState, 'components' | 'boards'>,
+  componentId: string,
+): Array<TraceState['boards'][number]> {
+  if (typeof document === 'undefined') return [];
   const el = document.getElementById(componentId) as
     | (HTMLElement & { boardSocket?: { anchorPin: string; accepts: string[] } })
     | null;
   const sock = el?.boardSocket;
-  if (!sock || !Array.isArray(sock.accepts)) return null;
+  if (!sock || !Array.isArray(sock.accepts)) return [];
   const self = state.components.filter((c) => c.id === componentId);
-  for (const b of state.boards) {
-    if (!sock.accepts.some((prefix) => b.boardKind.startsWith(prefix))) continue;
-    if (!isBoardSeated(b.id, b.boardKind, b.x, b.y, self)) continue;
-    const pin = boardPinToNumber(b.boardKind, pinName);
-    if (pin !== null) return { pin, boardId: b.id };
+  return state.boards.filter(
+    (b) =>
+      sock.accepts.some((prefix) => b.boardKind.startsWith(prefix)) &&
+      isBoardSeated(b.id, b.boardKind, b.x, b.y, self),
+  );
+}
+
+/**
+ * The id of a board seated on socket `componentId` with a pad named `pinName`
+ * there, or null: the board's pad sits on the socket's, so the two are one
+ * net with no wire drawn. A pad counts when the board's element lists it
+ * (pinInfo) or its pin map knows it, a supply or ground pad included (where
+ * traceThroughSocket, which looks for the pin a part reads, also answers but
+ * as a rail). The circuit check asks this to know a socket pad is not left
+ * open (circuitVerifier, pinReachesAnotherPart).
+ */
+export function boardSeatedOnSocketPad(
+  state: Pick<TraceState, 'components' | 'boards'>,
+  componentId: string,
+  pinName: string,
+): string | null {
+  for (const b of boardsSeatedOn(state, componentId)) {
+    const pads = (document.getElementById(b.id) as (HTMLElement & { pinInfo?: Array<{ name: string }> }) | null)
+      ?.pinInfo;
+    if (pads?.some((p) => p.name === pinName) || boardPinToNumber(b.boardKind, pinName) !== null) return b.id;
   }
   return null;
 }
@@ -403,17 +437,20 @@ function walk(
   // neighbour's key is exactly how the two chips stopped sharing one key.
   if (isRoot) {
     const netKey = resolveChipNetKey(state, fromId, fromPin);
-    if (netKey !== null) return { arduinoPin: netKey, ...flags(activeSeen, reactiveSeen) };
+    if (netKey !== null) {
+      return { arduinoPin: netKey, chipId: node.chipPin?.id ?? fromId, ...flags(activeSeen, reactiveSeen) };
+    }
   }
   if (node.chipPin) {
     return {
       arduinoPin: syntheticChipPin(node.chipPin.id, node.chipPin.pin),
+      chipId: node.chipPin.id,
       ...flags(activeSeen, reactiveSeen),
     };
   }
   if (chipHit) return chipHit;
   if (isRoot && isChipPinSource(componentById(state.components, fromId)?.metadataId, fromPin)) {
-    return { arduinoPin: syntheticChipPin(fromId, fromPin), ...flags(activeSeen, reactiveSeen) };
+    return { arduinoPin: syntheticChipPin(fromId, fromPin), chipId: fromId, ...flags(activeSeen, reactiveSeen) };
   }
   return { arduinoPin: null, ...flags(activeSeen, reactiveSeen) };
 }
@@ -624,13 +661,17 @@ function isPassThroughPin(p: NodeInfo['pins'][number]): boolean {
  * textbook level shifter, answered the Uno's pad from the Uno's side of the
  * 10k and never crossed it, so the bus fabric linked nothing
  * (velxio/velxio-prod#189).
+ *
+ * `rails` are the names of the supply and ground pads the walk ends on, the
+ * nearest first: what holds a line that no pin drives.
  */
 export function boardPadsAcrossResistors(
   state: TraceState,
   componentId: string,
   pinName: string,
-): Array<{ boardId: string; pin: number }> {
-  const out: Array<{ boardId: string; pin: number }> = [];
+): { gpio: Array<{ boardId: string; pin: number; onNode: boolean }>; rails: string[] } {
+  const gpio: Array<{ boardId: string; pin: number; onNode: boolean }> = [];
+  const rails: string[] = [];
   const have = new Set<string>();
   const visited = new Set<string>();
   const seen = new Map<string, number>();
@@ -646,8 +687,9 @@ export function boardPadsAcrossResistors(
         const k = `${hit.boardId}\u0000${hit.arduinoPin}`;
         if (have.has(k)) continue;
         have.add(k);
-        out.push({ boardId: hit.boardId, pin: hit.arduinoPin });
+        gpio.push({ boardId: hit.boardId, pin: hit.arduinoPin, onNode: depth === 0 });
       }
+      for (const hit of node.boardHits) if (hit.railName) rails.push(hit.railName);
       // A supply or ground node, or one another part holds: the level is
       // that node's, and stops here.
       if (node.boardHits.length > 0 || !node.pins.every(isPassThroughPin)) continue;
@@ -660,7 +702,7 @@ export function boardPadsAcrossResistors(
     }
     frontier = next;
   }
-  return out;
+  return { gpio, rails };
 }
 
 /**
@@ -680,9 +722,124 @@ export function traceBoardGpio(
   pinName: string,
   boardId?: string,
 ): number | null {
+  return traceBoardPad(state, componentId, pinName, boardId)?.arduinoPin ?? null;
+}
+
+/** The same pad with what the walk crossed on its way to it. */
+export function traceBoardPad(
+  state: TraceState,
+  componentId: string,
+  pinName: string,
+  boardId?: string,
+): TraceResult | null {
   const hit = walk(state, componentId, pinName, 0, false, new Map(), true, boardId);
-  if (hit.arduinoPin === null) return null;
-  if (hit.arduinoPin < 0 || hit.arduinoPin >= SYNTHETIC_CHIP_PIN_BASE) return null;
+  if (!isBoardPin(hit.arduinoPin)) return null;
   if (boardId !== undefined && hit.boardId !== undefined && hit.boardId !== boardId) return null;
-  return hit.arduinoPin;
+  return hit;
+}
+
+/**
+ * The board pads on the node of (componentId, pinName) itself: the ones a
+ * wire, a breadboard strip or a socket joins it to, without crossing any
+ * part. `gpio` are board signal pins; `rails` are the other pads, supply,
+ * ground or reset (arduinoPin -1, each with its railName).
+ *
+ * traceDetailed answers one pad and crosses resistors to find it, so there a
+ * rail behind a pull-up and a rail on the wire look alike. A caller that
+ * needs to know the level a supply holds this very node at asks this.
+ */
+export function boardPadsOnNode(
+  state: TraceState,
+  componentId: string,
+  pinName: string,
+): { gpio: TraceResult[]; rails: TraceResult[] } {
+  const node = collectNode(state, componentId, pinName, new Map(), 0, undefined, true);
+  return { gpio: node.drivenAll, rails: node.boardHits };
+}
+
+/**
+ * The node of (componentId, pinName) itself, as boardPadsOnNode walks it: the
+ * part pins on it (the pin itself included, `metadataId` undefined for an id
+ * no component has) and whether a board pad is on it.
+ */
+export function partPinsOnNode(
+  state: TraceState,
+  componentId: string,
+  pinName: string,
+): { pins: Array<{ componentId: string; pinName: string; metadataId: string | undefined }>; boardPad: boolean } {
+  const node = collectNode(state, componentId, pinName, new Map(), 0, undefined, true);
+  return {
+    pins: node.pins.map((p) => ({ componentId: p.componentId, pinName: p.pinName, metadataId: p.comp?.metadataId })),
+    boardPad: node.drivenAll.length > 0 || node.boardHits.length > 0,
+  };
+}
+
+/** A signal pad of a board, and what the first wire that ends on it calls it. */
+export interface BoardPad {
+  readonly boardId: string;
+  readonly pin: number;
+  /** Undefined for a pad no wire ends on: its board sits on a socket. */
+  readonly pinName: string | undefined;
+}
+
+/**
+ * The signal pads of boards that are one line on the bench, for each line that
+ * has two of them or more: joined by wires, breadboard strips and sockets, and
+ * by no part between them. `rails` are the names of the other pads on the line
+ * (supply, ground, reset).
+ *
+ * A pad ends the walk of a node, and two nodes that share one are one line: a
+ * board wired between two others.
+ */
+export function joinedBoardPads(state: TraceState): Array<{ pads: BoardPad[]; rails: string[] }> {
+  interface Line {
+    readonly pads: Map<string, BoardPad>;
+    readonly rails: string[];
+  }
+  const names = new Map<string, string>();
+  const padOf = (componentId: string, pinName: string): { boardId: string; pin: number } | null => {
+    const kind = state.boards.find((b) => b.id === componentId)?.boardKind;
+    const pin = kind === undefined ? null : boardPinToNumber(kind, pinName);
+    return pin !== null && isBoardPin(pin) ? { boardId: componentId, pin } : null;
+  };
+  const keyOf = (pad: { boardId: string; pin: number }): string =>
+    pinKey(pad.boardId, String(pad.pin));
+  for (const w of state.wires) {
+    for (const end of [w.start, w.end]) {
+      const pad = padOf(end.componentId, end.pinName);
+      if (pad && !names.has(keyOf(pad))) names.set(keyOf(pad), end.pinName);
+    }
+  }
+  const lines = new Map<string, Line>();
+  const visited = new Set<string>();
+  for (const { start } of state.wires) {
+    if (visited.has(pinKey(start.componentId, start.pinName))) continue;
+    const node = collectNode(
+      state,
+      start.componentId,
+      start.pinName,
+      new Map(),
+      0,
+      undefined,
+      true,
+    );
+    for (const p of node.pins) visited.add(pinKey(p.componentId, p.pinName));
+    const own = padOf(start.componentId, start.pinName);
+    const pads = node.drivenAll.map((hit) => ({ boardId: hit.boardId!, pin: hit.arduinoPin! }));
+    const line: Line = { pads: new Map(), rails: node.boardHits.map((hit) => hit.railName ?? '') };
+    for (const pad of own ? [own, ...pads] : pads) {
+      const key = keyOf(pad);
+      const had = lines.get(key);
+      if (had && had !== line) {
+        for (const [k, p] of had.pads) line.pads.set(k, p);
+        line.rails.push(...had.rails);
+      } else {
+        line.pads.set(key, { ...pad, pinName: names.get(key) });
+      }
+      for (const k of line.pads.keys()) lines.set(k, line);
+    }
+  }
+  return [...new Set(lines.values())]
+    .filter((line) => line.pads.size > 1)
+    .map((line) => ({ pads: [...line.pads.values()], rails: line.rails }));
 }

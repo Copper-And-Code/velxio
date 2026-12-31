@@ -3,6 +3,39 @@
 Decisions taken in this fork, newest first, each with its date and its reason. Upstream Velxio has
 no such file: this one is the fork's own.
 
+## 2026-12-31: upstream merged up to `8aca695c`, without its CLA workflow
+
+The branch now contains upstream's `master` at `8aca695c9b6496cf83a80cd4e9668f2588b2cd52`
+(2026-12-31), 633 commits after the previous merge base, `8de13642` (2026-11-25). Where both sides
+had changed the same lines, the rule was upstream's version plus the fork's additions: the three
+panel boards, the STM32H7 bridge, the World and the recorder.
+
+Left out: `.github/workflows/cla.yml`, new in upstream. It asks whoever opens a pull request to
+sign upstream's contributor agreement, and keeps the signatures on a branch of the repository it
+runs in. In this fork it would ask for signatures to an agreement that is not the fork's to
+collect. It is the same case as QEMU's `lockdown.yml`, removed from the fork's qemu-rp2040-pico on
+2026-12-08: a workflow that speaks for the upstream project. If a later merge brings it back, or
+stops on it, leave it out again.
+
+Different from upstream on purpose:
+
+- **Pins of the STM32H743 Core.** Upstream now takes the ports A to I in STM32 pin names. The
+  lane of this board takes A to H, so `boardPinToNumber` still answers `null` for its port I.
+- **"Upload firmware".** The STM32H743 Core and the RP2350-Touch-LCD-4 boot the firmware that the
+  server has, so they take no file, as the Raspberry Pi boards do. Upstream's test of that list
+  says so for them. The ESP32-4848S040 takes the files of an ESP32-S3.
+- **QEMU.** Upstream's image downloads its own QEMU libraries, revision 1.2.12. The fork keeps the
+  ones of `scripts/prebuilt.lock`, which do not have what upstream's file notes for 1.2.11 and
+  1.2.12: ADC readings through each chip's attenuation and calibration, and the LEDC duty as
+  value / 2^N. The worker takes both forms of the duty.
+
+The README below the divider is upstream's at the new commit. The check of 2026-12-08 becomes:
+
+```bash
+n=$(grep -n '^> upstream that this branch contains\.$' README.md | cut -d: -f1)
+tail -n +$((n + 2)) README.md | cmp - <(git show 8aca695c9b6496cf83a80cd4e9668f2588b2cd52:README.md)
+```
+
 ## 2026-12-08: the ESP32 libraries of the lock come from a release that carries the ROM notices
 
 `scripts/prebuilt.lock` moves from `velxio-2026.11.27c` to `velxio-2026.12.08` of

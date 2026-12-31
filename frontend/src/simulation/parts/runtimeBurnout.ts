@@ -12,16 +12,25 @@
  * operating point to each part's rating and draws smoke on it. We do the same,
  * but wrap the threshold in a first-order "thermal" delay so a brief inrush
  * spike doesn't destroy a part — only a sustained overload (or a catastrophic
- * >=3x overload, which is instant) does.
+ * one, which is instant) does.
+ *
+ * Each part's stress is a ratio (above 1 for BURN_DELAY_MS it burns; at or above
+ * CATASTROPHIC_RATIO it burns at once), and the ratio is the part's own:
+ * - a resistor: power / (RESISTOR_BURN_SAFETY x its rating), so it burns after
+ *   0.7 s above 2x its rated power and at once at 6x
+ *   (velxio/velxio-prod#266);
+ * - an electrolytic capacitor: its voltage over its rated voltage, so 3x
+ *   burns it at once, and more than 0.5 V backwards bursts it at once.
  *
  * The LED keeps its own burnout in BasicParts (it has a per-frame render loop);
  * this monitor covers passive parts that don't: resistors (power) and
  * electrolytic capacitors (over-voltage / reverse polarity).
  */
 import { useElectricalStore } from '../../store/useElectricalStore';
-import { useSimulatorStore } from '../../store/useSimulatorStore';
+import { getBoardPinManager, useSimulatorStore } from '../../store/useSimulatorStore';
 import { parseValueWithUnits } from '../spice/valueParser';
 import { pinCurrentFindings } from '../verify/pinCurrent';
+import { solvedGpioOverVoltages } from '../verify/gpioOverVoltage';
 import { readSpan, spanStats } from '../spice/waveformStats';
 import type { TimeWaveforms } from '../spice/types';
 import { formatRating, isRatedResistor, resistorPowerRating } from './resistorRating';
@@ -260,7 +269,9 @@ function checkPinCurrents(): void {
   const { boards } = useSimulatorStore.getState();
   const { branchCurrents, pinNetMap } = useElectricalStore.getState();
   if (!boards?.length || !branchCurrents) return;
-  for (const f of pinCurrentFindings(boards, branchCurrents, pinNetMap)) {
+  const dacAt = (boardId: string, pin: number) =>
+    getBoardPinManager(boardId)?.getPinVolts(pin) ?? null;
+  for (const f of pinCurrentFindings(boards, branchCurrents, pinNetMap, dacAt)) {
     const key = `${f.boardId}:${f.pinName ?? '*'}`;
     const before = reportedPinCurrent.get(key);
     if (before === f.severity || before === 'error') continue;
@@ -272,6 +283,37 @@ function checkPinCurrents(): void {
         window.dispatchEvent(
           new CustomEvent('velxio-circuit-fault', {
             detail: { componentId: f.boardId, kind: 'pin-current', message: f.message, severity: f.severity },
+          }),
+        );
+      } catch {
+        /* CustomEvent unavailable — the console.warn is enough */
+      }
+    }
+  }
+}
+
+/**
+ * A GPIO the running circuit holds above what its pad takes
+ * (velxio/velxio-prod#261): reported once per pin per run, as a warning, the
+ * same finding the check before Run gives for the canvas as it stood.
+ */
+const reportedGpioOver = new Set<string>();
+
+function checkGpioOverVoltages(): void {
+  const { boards, components } = useSimulatorStore.getState();
+  const { nodeVoltages, pinNetMap } = useElectricalStore.getState();
+  if (!boards?.length || !nodeVoltages || !pinNetMap) return;
+  for (const f of solvedGpioOverVoltages(boards, nodeVoltages, pinNetMap, components)) {
+    const key = `${f.boardId}:${f.pinName}`;
+    if (reportedGpioOver.has(key)) continue;
+    reportedGpioOver.add(key);
+    // eslint-disable-next-line no-console
+    console.warn(`[gpio-over-voltage] ${f.message}`);
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('velxio-circuit-fault', {
+            detail: { componentId: f.boardId, kind: 'over-voltage', message: f.message, severity: 'warning' },
           }),
         );
       } catch {
@@ -377,7 +419,10 @@ function check(): void {
   // pin is overloaded by an inrush, and no part burns on one at once (see
   // decideBurn). The operating point it settles to is checked as any is.
   const transient = stepAtS !== undefined;
-  if (!transient) checkPinCurrents();
+  if (!transient) {
+    checkPinCurrents();
+    checkGpioOverVoltages();
+  }
   checkTransistors();
   const sim = useSimulatorStore.getState();
   const now = Date.now();
@@ -414,6 +459,7 @@ export function installRuntimeBurnoutMonitor(): void {
       lastHexEpoch = s.hexEpoch;
       overSinceByComponent.clear();
       reportedPinCurrent.clear();
+      reportedGpioOver.clear();
       reportedTransistor.clear();
       transistorOverSince.clear();
     }

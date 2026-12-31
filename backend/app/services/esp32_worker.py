@@ -172,6 +172,9 @@ try:
         UartBusTable as _UartBusTable,
         NOT_ROUTED as _UART_NOT_ROUTED,
         owner_of as _uart_owner_of,
+        chip_uart_key as _chip_uart_key,
+        add_chip_uarts as _add_chip_uarts,
+        remove_chip_uarts as _remove_chip_uarts,
     )
 except ImportError:
     import importlib.util, pathlib, sys as _sys
@@ -183,6 +186,9 @@ except ImportError:
     _UartBusTable = _mod.UartBusTable      # type: ignore[assignment]
     _UART_NOT_ROUTED = _mod.NOT_ROUTED     # type: ignore[assignment]
     _uart_owner_of = _mod.owner_of         # type: ignore[assignment]
+    _chip_uart_key = _mod.chip_uart_key    # type: ignore[assignment]
+    _add_chip_uarts = _mod.add_chip_uarts  # type: ignore[assignment]
+    _remove_chip_uarts = _mod.remove_chip_uarts  # type: ignore[assignment]
 
 # The level of the pads a module's pull resistor is on (board-buses.md, "Pull
 # resistors on a line"): QEMU's injection keeps the last level written, and a
@@ -1990,9 +1996,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     duty_ptr = lib.qemu_picsimlab_get_internals(6)  # LEDC_CHANNEL_DUTY
                     if duty_ptr:
                         exact = float((ctypes.c_float * 16).from_address(duty_ptr)[ledc_ch])
-                        # Full on reads 100.39 % at 8 bits (the fork's
-                        # 2^N - 1 divisor, velxio/velxio-prod#174): that is
-                        # 100 %, not a value to discard.
+                        # Full on reads 100.39 % at 8 bits on libqemu up
+                        # to 1.2.11 (the fork's 2^N - 1 divisor,
+                        # velxio/velxio-prod#174): that is 100 %, not a
+                        # value to discard. From 1.2.12 the fork divides by
+                        # 2^N as the chip does (#262) and this never fires.
                         if 100.0 < exact < 101.0:
                             exact = 100.0
                         if 0.0 <= exact <= 100.0:
@@ -3067,7 +3075,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         # as the hardcoded slaves above.
         # See docs/wiki/custom-chips-esp32-backend-runtime.md
         try:
-            from app.services.wasm_chip_runtime import ChipNetBus, WasmChipRuntime
+            from app.services.wasm_chip_runtime import ChipNetBus, WasmChipRuntime, rom_from_record
             from app.services.wasm_chip_slave   import WasmChipI2CSlave
         except ImportError:
             # Fallback: same pattern as esp32_i2c_slaves at the top of
@@ -3082,6 +3090,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             _spec_rt.loader.exec_module(_mod_rt)
             WasmChipRuntime = _mod_rt.WasmChipRuntime
             ChipNetBus = _mod_rt.ChipNetBus
+            rom_from_record = _mod_rt.rom_from_record
             _spec_sl = importlib.util.spec_from_file_location(
                 'wasm_chip_slave', _here / 'wasm_chip_slave.py'
             )
@@ -3097,7 +3106,15 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         else:
             try:
                 wasm_bytes = base64.b64decode(wasm_b64)
+                # The chip's external ROM (vx_rom_size / vx_rom_read), when
+                # the tab sent one. One that cannot be read whole is a load
+                # error, as a module that cannot be is.
+                rom        = rom_from_record(s)
                 attrs      = s.get('attrs', {}) or {}
+                # The attributes' values as text, for the ones the chip
+                # registers as strings. Absent on older frontends, which
+                # sent no text at all.
+                str_attrs  = s.get('str_attrs', {}) or {}
                 pin_map    = s.get('pin_map', {}) or {}
                 # chip.json's display size and the canvas component id, so a
                 # framebuffer chip's rows can be routed to its element. Absent
@@ -3146,17 +3163,21 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 # _on_uart_tx, which is already in the QEMU thread holding the
                 # lock — re-acquiring there triggers an assertion).
                 # The table answers from the wiring the tab mapped and the live
-                # matrix; a chip on no controller writes into the air (F6). The
-                # record itself names no UART any more.
+                # matrix, per UART handle: each handle the chip attached is on
+                # the controller its own pads are wired to, and one on no
+                # controller writes into the air (F6). The record itself names
+                # no UART any more. The cell is empty and nothing is
+                # registered until chip_setup returns, so a write from setup
+                # reaches no wire, as in the tab.
                 _rt_cell: list = [None]
 
-                def _chip_uart_writer(data: bytes,
-                                      _lib=lib,
-                                      _lock=_lock_iothread,
-                                      _unlock=_unlock_iothread,
-                                      _is_locked=_iothread_locked,
-                                      _cell=_rt_cell):
-                    unit = _uart_table.unit_of(_cell[0])
+                def _chip_uart_port_writer(handle: int, data: bytes,
+                                           _lib=lib,
+                                           _lock=_lock_iothread,
+                                           _unlock=_unlock_iothread,
+                                           _is_locked=_iothread_locked,
+                                           _cell=_rt_cell):
+                    unit = _uart_table.unit_of(_chip_uart_key(_cell[0], handle))
                     if unit is None:
                         return
                     uart_id = int(unit)
@@ -3178,11 +3199,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
                 runtime = WasmChipRuntime(
                     wasm_bytes, attrs, _emit,
+                    str_attrs=str_attrs,
                     pin_map=pin_map,
                     pin_writer=_chip_pin_writer,
                     pin_reader=_chip_pin_reader,
                     pin_releaser=_chip_pin_releaser,
-                    uart_writer=_chip_uart_writer,
+                    uart_port_writer=_chip_uart_port_writer,
                     timer_scheduler=_chip_timer_scheduler,
                     net_map=net_map,
                     net_bus=net_bus,
@@ -3193,6 +3215,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     # published by the tab beside the attrs; absent on older
                     # frontends, and then every pad reads as in the air.
                     pad_volts=s.get('pad_volts') if isinstance(s.get('pad_volts'), dict) else None,
+                    rom=rom,
                 )
                 runtime.run_chip_setup()
                 _rt_cell[0] = runtime
@@ -3210,10 +3233,14 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     sensor_data['slave']    = slave
                     _log("[custom-chip] I2C slave registered at "
                          + ", ".join(f"0x{a:02x}" for a in runtime.i2c_addresses))
-                if runtime.uart_config is not None:
-                    _uart_table.add(runtime, runtime, owner=_uart_owner_of(s))
+                if runtime.uart_count():
+                    # Every handle the chip attached in chip_setup, each under
+                    # the owner the tab's map names it by (the chip's id for
+                    # handle 0, `<id>:uart<h>` for the others).
+                    n_uarts = _add_chip_uarts(_uart_table, runtime, _uart_owner_of(s))
                     _log(f"[custom-chip] UART chip registered "
-                         f"(owner={_uart_owner_of(s)!r}, on the UART the tab's map names)")
+                         f"(owner={_uart_owner_of(s)!r}, {n_uarts} UART(s), "
+                         f"each on the UART the tab's map names)")
                 if runtime.spi_config is not None:
                     _chip_spi_runtimes.append(runtime)
                     _spi_population_changed()
@@ -3224,13 +3251,18 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 if net_map:
                     _log(f"[custom-chip] chip nets: {net_map} "
                          f"watching={runtime.has_net_watches()}")
-                if (runtime.i2c_address is None and runtime.uart_config is None
+                if (runtime.i2c_address is None and runtime.uart_count() == 0
                         and runtime.spi_config is None):
                     _log("[custom-chip] WASM loaded but no I2C/UART/SPI peripherals declared "
                          "— chip is GPIO-only")
                 sensor_data['runtime'] = runtime
             except Exception as e:
                 _log(f"[custom-chip] failed to load: {e!r}")
+                # The tab says it under the chip's group and marks the chip
+                # (velxio-prod #506): the sentence a missing chip_setup or
+                # import gets (chip_module_check), or the trap itself.
+                _emit({'type': 'chip_error', 'where': 'load', 'error': str(e),
+                       'component_id': s.get('component_id') or None})
 
     def _detach_custom_chip_sensor(sensor_data: dict) -> None:
         """Undo _attach_custom_chip_sensor for a chip removed from the canvas.
@@ -3239,7 +3271,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         rt = sensor_data.get('runtime')
         if rt is None:
             return
-        _uart_table.remove(rt)
+        _remove_chip_uarts(_uart_table, rt)
         for lst in (_chip_spi_runtimes,
                     _chip_pin_watch_runtimes, _chip_timer_runtimes,
                     _chip_fb_runtimes):
@@ -3323,19 +3355,28 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             _pads.chip_drive(self.gpio, self.owner, level)
 
         # The chip timer thread's view of it (see _chip_timer_thread). Asking
-        # the twin the time takes the samples due, so a pad that moved while
-        # the thread was asking is due at once.
+        # the twin the time takes the samples due, so the pad may have moved
+        # since the thread last put it.
         def next_timer_deadline(self):
+            looked = self._looked_ns
+            floor = None if looked is None else looked + _MPU_INT_LOOK_NS
             if self.slave.int_pad() != self._last:
-                return 0
+                if floor is None or self._pulses is None:
+                    return 0
+                # The end of the pulse on the pad is due at once. A pulse
+                # that started since the last look waits for the floor, as
+                # any sample does: that look delivers it, live or over.
+                # Looking at once took the lock at every edge on a host slow
+                # enough that the next 8 kHz sample began before the thread
+                # asked again (velxio-prod #505).
+                active, _idle = self.slave.int_pad_levels()
+                return 0 if self._last == active else floor
             # Asking the time takes the samples due: one that pulsed since
             # the pad was last looked at is owed a pulse, over or not, at the
             # next look the floor allows.
-            looked = self._looked_ns
             if self._pulses is not None and self.slave.int_pulses() != self._pulses:
-                return 0 if looked is None else looked + _MPU_INT_LOOK_NS
-            return self.slave.int_wake_ns(
-                None if looked is None else looked + _MPU_INT_LOOK_NS)
+                return 0 if looked is None else floor
+            return self.slave.int_wake_ns(floor)
 
         def fire_due_timers(self) -> None:
             self._looked_ns = _chip_now_ns()
@@ -3810,6 +3851,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # the block below would deadlock the command thread on the first
             # button press.
             _ir_pending: list = []
+            # Held keys to put on a keypad once the lock is back off. The
+            # QEMU thread asks for `_sensors_lock` from inside
+            # `_on_pin_change`, where it already holds the IO-thread lock, so
+            # taking the IO-thread lock here with `_sensors_lock` held is the
+            # two locks in the opposite order: a key that changed in the
+            # middle of a scan froze the board for good (issue #513).
+            _keypad_pending = None
             with _sensors_lock:
                 sensor = _sensors.get(gpio)
                 if sensor:
@@ -3837,20 +3885,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     elif stype == 'matrix-keypad':
                         kp = sensor.get('keypad')
                         if kp is not None and 'pressed' in cmd:
-                            # Same rule as set_pin above: this runs on the
-                            # command thread and drives pins a sketch may have
-                            # interrupts on. The calls from QEMU callbacks
-                            # (pin write/dir sync) must NOT take the lock —
-                            # they already hold it and the BQL is not
-                            # recursive — so the lock lives at the THREAD
-                            # boundary, not inside _keypad_apply.
-                            if _lock_iothread:
-                                _lock_iothread(b'esp32_worker.py:keypad', 0)
-                            try:
-                                _keypad_apply(kp.set_held(cmd.get('pressed')))
-                            finally:
-                                if _unlock_iothread:
-                                    _unlock_iothread()
+                            _keypad_pending = (kp, cmd.get('pressed'))
                     elif stype == 'mpu6050' and slave is not None:
                         # Only what this update names: a value it leaves out
                         # stays where the record or an earlier update put it.
@@ -3884,6 +3919,22 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                                 rt.update_pad_volts(new_volts)
                             except Exception as e:
                                 _log(f'[custom-chip] pad_volts update failed: {e!r}')
+
+            if _keypad_pending is not None:
+                # Same rule as set_pin above: this runs on the command thread
+                # and drives pins a sketch may have interrupts on. The calls
+                # from QEMU callbacks (pin write/dir sync) must NOT take the
+                # lock — they already hold it and the BQL is not recursive —
+                # so the lock lives at the THREAD boundary, not inside
+                # _keypad_apply.
+                _kp, _held = _keypad_pending
+                if _lock_iothread:
+                    _lock_iothread(b'esp32_worker.py:keypad', 0)
+                try:
+                    _keypad_apply(_kp.set_held(_held))
+                finally:
+                    if _unlock_iothread:
+                        _unlock_iothread()
 
             for _g, _p in _ir_pending:
                 with _sensors_lock:
