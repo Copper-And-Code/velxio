@@ -6,12 +6,12 @@
 # source of a release is that repository at its tag):
 #   QEMU, ESP32 libraries + ROMs   Copper-And-Code/qemu-picsimlab      (velxio-s3)
 #   QEMU, RP2350 qemu-system-arm   Copper-And-Code/qemu-rp2040-pico    (rp2350)
-#   VELXIO firmwares               Copper-And-Code/copper-and-code-mcu-boards (velxio)
+#   VELXIO firmwares               Copper-And-Code/copper-and-code-mcu-boards (main)
 # A new build: publish it there, then change its line here.
 
 tar  https://github.com/Copper-And-Code/qemu-picsimlab/releases/download/velxio-2026.12.08/velxio-qemu-esp32-velxio-2026.12.08-linux-x86_64.tar.gz  09e0acc7cad0b0be12c99b81bda144a4a4d57bfbb0865aae814af4d3c247a327  prebuilt/qemu
 tar  https://github.com/Copper-And-Code/qemu-rp2040-pico/releases/download/velxio-2026.11.27c/velxio-qemu-rp2350-velxio-2026.11.27c-linux-x86_64.tar.gz  ca90aa03e2f60a10e4d29370b771c13e487bee6b903f14229a40052646480a48  prebuilt/qemu
 
-file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.11.26/ESP32_4848S040-VELXIO-v0.1.8-24-g92363ea.bin  c5abfcc51e975ce03587266bef3867fbd48254204edce2fb161ec66b749e9a5d  frontend/public/firmware/micropython-esp32-4848s040-velxio.bin
-file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.11.26/WAVESHARE_RP2350_TOUCH_LCD_4-VELXIO-v0.1.8-24-g92363ea.uf2  08f9fb408b99001c01e40a53d2f387c9d19fc4b6f93a5b46fbc5fc4c62c5d38f  prebuilt/rp2350/waveshare-rp2350-lcd4-velxio.uf2
-file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.11.26/STM32H7_CORE-VELXIO-v0.1.8-24-g92363ea.elf  a3353259b59747e8ee1ac4175baf0bbb9871022148dc742188ef70ed4579089f  prebuilt/stm32h7/firmware.elf
+file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.12.31/ESP32_4848S040-VELXIO-v0.1.19-4-g2d30b65.bin  c84333ca7ed0d70f76d5566d90acdccfb97fbb47bc42099cd3a8d6abd674b83f  frontend/public/firmware/micropython-esp32-4848s040-velxio.bin
+file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.12.31/WAVESHARE_RP2350_TOUCH_LCD_4-VELXIO-v0.1.19-4-g2d30b65.uf2  1cd307276f5b691a2efe37ca1015297a22d53f1fa0bbd331a9aab9a510379399  prebuilt/rp2350/waveshare-rp2350-lcd4-velxio.uf2
+file https://github.com/Copper-And-Code/copper-and-code-mcu-boards/releases/download/velxio-2026.12.31/STM32H7_CORE-VELXIO-v0.1.19-4-g2d30b65.elf  befdbebe6cb7fe3b87a8c79fc26d9e241bd6823029918583eb7e72156b24d8c8  prebuilt/stm32h7/firmware.elf

@@ -3,6 +3,20 @@
 Decisions taken in this fork, newest first, each with its date and its reason. Upstream Velxio has
 no such file: this one is the fork's own.
 
+## 2026-12-31: the VELXIO firmwares are those of v0.1.20
+
+`scripts/prebuilt.lock` moves the three firmwares of the panel boards from `velxio-2026.11.26` to
+`velxio-2026.12.31` of Copper-And-Code/copper-and-code-mcu-boards. The old ones came from its
+branch `velxio`, at `92363ea` (2026-11-26). The three `VELXIO` variants have since been in `main`
+too, so the new ones are built there, at `2d30b65`, and the simulator runs the same drivers as the
+boards. That commit is v0.1.20: the files have `v0.1.19-4-g2d30b65` in their names because they were
+built before the tag was made. What that brings: LVGL 9.6 through omnipython-lvgl 9.6.4 (it was
+9.5), MicroPython 1.29 with a fix of its garbage collector (`gc_realloc`), a Ctrl-C that the display
+driver no longer loses, and on the ESP32-4848S040 a screen that goes on after a full schedule queue.
+
+The ELF of the STM32H743 Core is now stripped of its debug information: 2 MB instead of 15. Renode
+runs the same code. Whoever debugs it builds the variant and uses the ELF of the build.
+
 ## 2026-12-31: upstream merged up to `8aca695c`, without its CLA workflow
 
 The branch now contains upstream's `master` at `8aca695c9b6496cf83a80cd4e9668f2588b2cd52`
