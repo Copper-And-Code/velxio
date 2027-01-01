@@ -56,7 +56,7 @@ How the binaries are built and where their sources are: [docs/BUILD-QEMU.md](doc
 
 This project is not affiliated with or endorsed by Velxio, MicroPython, LVGL or the manufacturers of the emulated boards, whose names belong to their owners.
 
-The CLA ([CLA.md](CLA.md)), the commercial license ([COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)) and the CLA check on pull requests described below concern upstream Velxio. This fork has no CLA, and the code it adds is under the AGPL-3.0, like Velxio, except the Copper and Code Studio examples (MIT, from [copper-and-code-studio](https://github.com/Copper-And-Code/copper-and-code-studio)) and the LVGL advanced demo (MIT, from [lv_binding_micropython](https://github.com/lvgl/lv_binding_micropython), © LVGL).
+The CLA ([CLA.md](CLA.md)), the commercial license ([COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)) and the CLA check on pull requests described below concern upstream Velxio. This fork has no CLA, and the code it adds is under the AGPL-3.0, like Velxio, except the Copper and Code Studio examples (MIT, from [copper-and-code-studio](https://github.com/Copper-And-Code/copper-and-code-studio)) and the LVGL advanced demo (MIT, from [lv_binding_micropython](https://github.com/lvgl/lv_binding_micropython), © LVGL). The QEMU work named above is not in this repository: it is under the GPL-2.0, in the two repositories linked in the table.
 
 ---
 
