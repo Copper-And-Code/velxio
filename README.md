@@ -4,12 +4,17 @@
 > (AGPLv3) that adds three panel boards running MicroPython + LVGL (STM32H743 Core, ESP32-4848S040,
 > Waveshare RP2350-Touch-LCD-4), the Copper and Code Studio examples, a 3D World and video recording.
 > It is not an official Velxio build: see [What this fork adds](#copper-and-code-fork-what-this-fork-adds).
-> Copper and Code is a personal project: its author works at STMicroelectronics, which makes the
-> STM32H743 emulated here; the project is not part of that work and uses public documentation only,
-> and ST does not sponsor or endorse it.
 > Try it in the browser, nothing to install:
 > [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Copper-And-Code/velxio?ref=stm32h7-renode)
 > (the editor opens on port 5173; see `.devcontainer/README.md`). Credits and licenses: `/credits` in the app.
+>
+> A personal, experimental project for makers. Its author works at STMicroelectronics, which makes
+> the STM32H743 emulated here; the project is not part of that work and uses public documentation
+> only. It is not sponsored or endorsed by ST or by any other manufacturer of the boards and chips
+> named here; their names only identify the hardware.
+>
+> It is not affiliated with or endorsed by Velxio, MicroPython or LVGL, whose names belong to
+> their owners.
 
 ## Copper and Code fork: what this fork adds
 
@@ -53,8 +58,6 @@ docker run -d --name velxio -p 3080:80 -v velxio-data:/app/data ghcr.io/copper-a
 How the binaries are built and where their sources are: [docs/BUILD-QEMU.md](docs/BUILD-QEMU.md).
 
 **Branches.** `stm32h7-renode` (the default) carries this work; `master` follows upstream Velxio.
-
-This project is not affiliated with or endorsed by Velxio, MicroPython, LVGL or the manufacturers of the emulated boards, whose names belong to their owners.
 
 The CLA ([CLA.md](CLA.md)), the commercial license ([COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)) and the CLA check on pull requests described below concern upstream Velxio. This fork has no CLA, and the code it adds is under the AGPL-3.0, like Velxio, except the Copper and Code Studio examples (MIT, from [copper-and-code-studio](https://github.com/Copper-And-Code/copper-and-code-studio)) and the LVGL advanced demo (MIT, from [lv_binding_micropython](https://github.com/lvgl/lv_binding_micropython), © LVGL). The QEMU work named above is not in this repository: it is under the GPL-2.0, in the two repositories linked in the table.
 
