@@ -28,10 +28,11 @@ const FIRMWARE_MAP: Record<string, FirmwareConfig> = {
   },
   // ESP32-4848S040: the VELXIO variant of copper-and-code-mcu-boards (MicroPython 1.29 +
   // LVGL, the panel on the emulator's RGB display), a whole 16 MB image at offset 0.
-  // Not in git (.gitignore): scripts/build_esp32.sh ESP32_4848S040 VELXIO, copied here.
+  // Not in git (.gitignore): scripts/fetch-prebuilt.sh puts it here. The key names its
+  // release in scripts/prebuilt.lock: a browser that has the key never asks for the file.
   'esp32-4848s040': {
     remote: '/firmware/micropython-esp32-4848s040-velxio.bin',
-    cacheKey: 'micropython-esp32-4848s040-velxio-v0.1.8-19',
+    cacheKey: 'micropython-esp32-4848s040-velxio-2026.12.31',
     fallback: '/firmware/micropython-esp32-4848s040-velxio.bin',
   },
   'esp32-c3': {
