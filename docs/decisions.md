@@ -11,7 +11,8 @@ changes for the boards here:
 
 - **ESP32:** GPIO32 and GPIO33 work as outputs, and deep sleep wakes by the timer or by a pad.
 - **ESP32, both cores in use:** a program that changes the speed of the CPU keeps its timers. With the
-  old library one that did it all the time lost 20 to 28 matches in 2000 and then stopped.
+  old library one that did it all the time lost 20 to 28 timer matches (CCOMPARE) in 2000 and then
+  stopped.
 - **ESP32-C3:** SPI2 works for programs that poll it, such as an SD card.
 
 The ROM images and their notices are the same files as before.
