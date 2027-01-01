@@ -1,5 +1,31 @@
 # LVGL advanced demo for the STM32H7_CORE in Velxio (Renode).
 #
+# From lv_binding_micropython, examples/advanced_demo.py at commit bec577bb (2025-07-13):
+# https://github.com/lvgl/lv_binding_micropython/blob/bec577bbeed9e498e40e04185f3c2f0023ffa50d/examples/advanced_demo.py
+# Changed here: `import display_driver` replaces lv.init() and the display and touch setup of each platform; the tracing helper is removed.
+#
+# MIT License
+#
+# Copyright (c) 2019-2021 LVGL
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
 # `import display_driver` is all the setup: it starts the 1024x600 LTDC panel,
 # LVGL on its two framebuffers, the touch (the Velxio canvas, through a mailbox)
 # and a background lv.timer_handler(), so this program has no main loop.
