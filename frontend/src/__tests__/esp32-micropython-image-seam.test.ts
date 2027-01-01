@@ -5,6 +5,8 @@
  * as before.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   getEsp32Firmware,
   installEsp32MicroPythonImages,
@@ -58,5 +60,24 @@ describe('the MicroPython image seam', () => {
     installEsp32MicroPythonImages(null);
     await getEsp32Firmware('esp32' as BoardKind);
     expect(fetched[0]).toMatch(/^https:\/\/micropython\.org\//);
+  });
+});
+
+/**
+ * The loader asks IndexedDB before the server. The ESP32-4848S040's image keeps its URL from one
+ * release to the next, so with the old key a browser that had run the board once kept the old
+ * firmware for good.
+ */
+describe('the ESP32-4848S040 image', () => {
+  it('has a cache key that names its release in scripts/prebuilt.lock', () => {
+    const read = (path: string) => readFileSync(resolve(__dirname, '../../..', path), 'utf8');
+    const release = read('scripts/prebuilt.lock').match(
+      /\/velxio-([\w.]+)\/ESP32_4848S040-VELXIO-\S+\.bin /,
+    )?.[1];
+    const key = read('frontend/src/simulation/Esp32MicroPythonLoader.ts').match(
+      /cacheKey: 'micropython-esp32-4848s040-velxio-([^']+)'/,
+    )?.[1];
+    expect(release).toBeTruthy();
+    expect(key).toBe(release);
   });
 });
