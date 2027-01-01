@@ -3,6 +3,19 @@
 Decisions taken in this fork, newest first, each with its date and its reason. Upstream Velxio has
 no such file: this one is the fork's own.
 
+## 2027-01-01: the ESP32 libraries are those of `velxio-2027.01.01`
+
+`scripts/prebuilt.lock` moves from `velxio-2026.12.08` to `velxio-2027.01.01` of
+Copper-And-Code/qemu-picsimlab, which contains lcgamboa/qemu up to `1d913c12dc` (2026-12-10). What
+changes for the boards here:
+
+- **ESP32:** GPIO32 and GPIO33 work as outputs, and deep sleep wakes by the timer or by a pad.
+- **ESP32, both cores in use:** a program that changes the speed of the CPU keeps its timers. With the
+  old library one that did it all the time lost 20 to 28 matches in 2000 and then stopped.
+- **ESP32-C3:** SPI2 works for programs that poll it, such as an SD card.
+
+The ROM images and their notices are the same files as before.
+
 ## 2026-12-31: the VELXIO firmwares are those of v0.1.20
 
 `scripts/prebuilt.lock` moves the three firmwares of the panel boards from `velxio-2026.11.26` to
