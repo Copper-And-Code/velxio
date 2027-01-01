@@ -154,7 +154,7 @@ class Run:
 
 def test_the_card_mounts_with_the_map_the_tab_sends():
     """The velxio.dev cell e-esp32-sd/qemu/L1: the loop reads the card back."""
-    run = Run(_sd_entry(VSPI, TAB_CS), until=b'SD PASS', secs=90)
+    run = Run(_sd_entry(VSPI, TAB_CS), until=b'SD PASS begin=1', secs=90)
     assert 'SD PASS begin=1' in run.text, run.why()
     assert 'Card Failed' not in run.text, run.why()
 
@@ -164,7 +164,7 @@ def test_the_peripherals_own_selects_stay_in_the_worker():
     the tab must not hear them: they were six WebSocket frames per byte, which
     the tab read as its CS pad moving (it re-selected its copy of the card and
     dumped the whole image for each one) until it stopped reading the socket."""
-    run = Run(_sd_entry(VSPI, TAB_CS), until=b'SD PASS', secs=90)
+    run = Run(_sd_entry(VSPI, TAB_CS), until=b'SD PASS begin=1', secs=90)
     assert 'SD PASS begin=1' in run.text, run.why()
     assert run.counts.get('spi_event', 0) == 0, run.why()
 
@@ -174,5 +174,5 @@ def test_a_card_on_hspi_does_not_answer_vspi():
     placed on the other controller must NOT answer what the sketch clocks on
     VSPI. A worker that ignored the controller would pass the test above and
     this one would catch it."""
-    run = Run(_sd_entry(HSPI, TAB_CS), until=b'SD FAIL', secs=90)
+    run = Run(_sd_entry(HSPI, TAB_CS), until=b'SD FAIL begin=0', secs=90)
     assert 'SD FAIL begin=0' in run.text, run.why()
